@@ -417,3 +417,91 @@ def test_desktop_model_change_persists_through_api_and_is_validated(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_desktop_api_key_fields_are_mask_only_and_route_exists(tmp_path, monkeypatch):
+    from freefall.desktop import render_desktop_page
+
+    page = render_desktop_page("tok123")
+    assert 'id="key_dashscope"' in page and 'id="key_deepseek"' in page
+    assert 'id="key_gemini"' in page and 'id="key_openai"' in page
+    assert 'id="saveApiKeys"' in page and "/api/key" in page
+    assert "API 密钥" in page and "Windows 加密" in page
+    assert 'id="key_dashscope" class="keyinput"' in page and 'type="password"' in page
+    assert "fillApiKeyState" in page
+
+    monkeypatch.setenv("FREEFALL_KEY_STORE", str(tmp_path / "keys.json"))
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    ctrl = DesktopController(str(_config(tmp_path)))
+    state = ctrl.snapshot()
+    assert state["config"]["api_keys"]["dashscope"] is False
+    assert [row["env"] for row in state["api_key_fields"]] == [
+        "DASHSCOPE_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENAI_API_KEY",
+    ]
+
+
+def test_desktop_api_key_save_uses_protected_store_and_never_returns_secret(tmp_path, monkeypatch):
+    from freefall.config import load_config
+
+    monkeypatch.setenv("FREEFALL_KEY_STORE", str(tmp_path / "keys.json"))
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    secret = "sk-desktop-test-NEVER-A-REAL-KEY"
+    cfg_path = _config(tmp_path)
+    ctrl = DesktopController(str(cfg_path))
+    server = make_desktop_server(ctrl, port=0)
+    thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        conn.request(
+            "POST",
+            "/api/key",
+            json.dumps({"env": "DASHSCOPE_API_KEY", "value": secret}).encode(),
+            {"X-Freefall-Token": server.token, "Content-Type": "application/json"},
+        )
+        response = conn.getresponse()
+        body = json.loads(response.read())
+        conn.close()
+        assert response.status == 200 and body["ok"] is True
+        assert body["state"]["config"]["api_keys"]["dashscope"] is True
+        assert secret not in json.dumps(body, ensure_ascii=False)
+        assert load_config(cfg_path).api_key("dashscope") == secret
+        on_disk = (tmp_path / "keys.json").read_text(encoding="utf-8")
+        assert secret not in on_disk and "dpapi:" in on_disk
+
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        conn.request(
+            "GET", "/api/state", headers={"X-Freefall-Token": server.token}
+        )
+        state_body = conn.getresponse().read()
+        conn.close()
+        assert secret.encode() not in state_body
+
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        conn.request(
+            "POST",
+            "/api/key",
+            json.dumps({"env": "PATH", "value": "nope"}).encode(),
+            {"X-Freefall-Token": server.token, "Content-Type": "application/json"},
+        )
+        response = conn.getresponse()
+        conn.close()
+        assert response.status == 400
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        conn.request(
+            "POST",
+            "/api/key",
+            json.dumps({"env": "DASHSCOPE_API_KEY", "value": "bad key"}).encode(),
+            {"X-Freefall-Token": server.token, "Content-Type": "application/json"},
+        )
+        response = conn.getresponse()
+        conn.close()
+        assert response.status == 400 and load_config(cfg_path).api_key("dashscope") == secret
+        ctrl._phase = "live"
+        assert ctrl.set_api_key("DASHSCOPE_API_KEY", "sk-replacement")[0] is False
+    finally:
+        server.shutdown()
+        server.server_close()

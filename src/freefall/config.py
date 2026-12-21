@@ -354,6 +354,20 @@ class Config:
 
     # ---- secrets (never stored, read from env at call time) ----
     def api_key(self, vendor: str) -> str | None:
+        # The desktop window can save keys in the per-user protected key store.
+        # Look only at this vendor's configured names, so a key intended for a
+        # different endpoint can never be sent to this one.
+        # A saved key wins over an inherited environment value: otherwise the
+        # desktop field would silently keep using an old key set before the
+        # user replaced it.
+        try:
+            from .api_keys import get_key
+        except Exception:
+            get_key = None
+        for name in self.key_envs.get(vendor, []):
+            value = get_key(name) if get_key is not None else None
+            if value:
+                return value
         for name in self.key_envs.get(vendor, []):
             value = os.environ.get(name)
             if value:
@@ -362,6 +376,13 @@ class Config:
 
     def api_key_source(self, vendor: str) -> str | None:
         """Name of the env var that supplies the key (never the value)."""
+        try:
+            from .api_keys import get_key
+        except Exception:
+            get_key = None
+        for name in self.key_envs.get(vendor, []):
+            if get_key is not None and get_key(name):
+                return name
         for name in self.key_envs.get(vendor, []):
             if os.environ.get(name):
                 return name

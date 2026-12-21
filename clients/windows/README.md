@@ -213,6 +213,14 @@ These are in the local 0.3.1 fork, not upstream Windows behaviour:
   Choosing a value saves it to the config only after validation; changes take
   effect on the next conversation, and the picker is locked while one is
   active. Existing custom model values stay selectable in the same panel.
+  **API 密钥** below it accepts DashScope, DeepSeek, Gemini and OpenAI keys
+  in password fields. Keys are saved only on this computer, encrypted with
+  Windows DPAPI in `%LOCALAPPDATA%\Freefall\api_keys.json` (never the TOML),
+  and the page later shows only configured/not configured. Blank fields keep
+  the existing key, saving does not return the value, and the inputs and save
+  button lock during an active conversation. A saved key is used on the next
+  connection in preference to the same environment variable; the original
+  environment-variable setup still works when no key is saved in the panel.
 - **Built-in browser research.**  `freefall browse "question"` uses installed
   Chrome headlessly, Bing's RSS search, page text extraction and the
   configured model to produce a cited Markdown report (`--json --output PATH`

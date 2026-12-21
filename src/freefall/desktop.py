@@ -84,6 +84,37 @@ MODEL_CHOICES: dict[str, list[dict[str, str]]] = {
     ],
 }
 
+# Password fields for the providers used by the default Qwen setup.  The
+# window never receives the key back: the snapshot only contains booleans
+# saying whether a key is configured.  The values go to the per-user
+# protected store (Windows DPAPI), not to config.toml.
+API_KEY_FIELDS: list[dict[str, str]] = [
+    {
+        "vendor": "dashscope",
+        "env": "DASHSCOPE_API_KEY",
+        "label": "通义千问 / DashScope",
+        "hint": "实时视频 / 语音与 Qwen 任务模型",
+    },
+    {
+        "vendor": "deepseek",
+        "env": "DEEPSEEK_API_KEY",
+        "label": "DeepSeek",
+        "hint": "安全判断与语音转写",
+    },
+    {
+        "vendor": "gemini",
+        "env": "GEMINI_API_KEY",
+        "label": "Gemini",
+        "hint": "屏幕控件定位",
+    },
+    {
+        "vendor": "openai",
+        "env": "OPENAI_API_KEY",
+        "label": "OpenAI",
+        "hint": "OpenAI 模型（可选）",
+    },
+]
+
 
 def _config_summary(config_path: str | None) -> tuple[dict[str, Any], str]:
     """Only non-secret display fields; never return key names or values."""
@@ -99,6 +130,7 @@ def _config_summary(config_path: str | None) -> tuple[dict[str, Any], str]:
         "safety_checks": bool(cfg.safety_checks),
         "risk_check": str(cfg.risk_check),
         "max_edge": int(cfg.max_edge),
+        "api_keys": {row["vendor"]: bool(cfg.api_key(row["vendor"])) for row in API_KEY_FIELDS},
     }, where
 
 
@@ -245,6 +277,7 @@ class DesktopController:
                 "confirm": confirm,
                 "config": dict(self._config),
                 "model_choices": MODEL_CHOICES,
+                "api_key_fields": API_KEY_FIELDS,
                 "config_path": self._config_path_shown,
                 "config_error": self._config_error,
                 "logged": self._logged,
@@ -377,6 +410,40 @@ class DesktopController:
                 return True, ""
             except Exception as exc:
                 return False, f"保存安全开关失败：{exc}"
+
+    def set_api_key(self, env_name: str, value: str) -> tuple[bool, str]:
+        """Save one of the offered API keys in the user-protected store.
+
+        Only fixed environment-variable names are accepted.  The snapshot
+        exposes configured/not-configured booleans, never the saved value.
+        """
+        env_name = str(env_name or "")
+        allowed = {row["env"] for row in API_KEY_FIELDS}
+        if env_name not in allowed:
+            return False, "不支持这个 API 密钥设置。"
+        value = str(value or "").strip()
+        if not value:
+            return False, "请输入 API 密钥。"
+        if len(value) > 8192 or any(ord(ch) < 33 or ord(ch) == 127 for ch in value):
+            return False, "API 密钥格式无效。"
+        with self._lock:
+            if self._phase in _ACTIVE:
+                return False, "请先停止当前会话，再修改 API 密钥。"
+            try:
+                from .api_keys import set_key
+
+                set_key(env_name, value)
+                self._config, self._config_path_shown = _config_summary(self.config_path)
+                self._config_error = ""
+                if self._phase == "error":
+                    self._phase = "idle"
+                self._error = ""
+                self._status = "API 密钥已保存到这台电脑，下次连接时生效。"
+                return True, ""
+            except ValueError:
+                return False, "API 密钥格式无效。"
+            except Exception:
+                return False, "无法把 API 密钥保存到这台电脑。"
 
     def set_model(self, field: str, value: str) -> tuple[bool, str]:
         """Persist a model choice without handing arbitrary text to the UI."""
@@ -869,6 +936,10 @@ class _Handler(BaseHTTPRequestHandler):
             ok, error = ctrl.set_safety(bool(data.get("enabled")))
         elif path == "/api/model":
             ok, error = ctrl.set_model(str(data.get("field") or ""), str(data.get("value") or ""))
+        elif path == "/api/key":
+            ok, error = ctrl.set_api_key(
+                str(data.get("env") or ""), str(data.get("value") or "")
+            )
         elif path == "/api/stop":
             ok, error = ctrl.stop()
         elif path == "/api/clear":
@@ -1068,6 +1139,10 @@ button.secondary{border:1px solid #38516f;border-radius:11px;padding:11px 20px;c
 .modelfield select{width:100%;min-width:0;background:#0d1b2a;color:#deebfb;border:1px solid #365677;border-radius:8px;padding:7px 8px;font:13px "Segoe UI",sans-serif;cursor:pointer}
 .modelfield select:hover:not(:disabled){border-color:#5796df}.modelfield select:disabled{opacity:.55;cursor:not-allowed}
 .modelfield .mhint{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:16px;color:#7f97b0}
+.keypanel{margin-top:14px;border-color:#35506b;background:linear-gradient(135deg,#111c2b,#101823)}
+.keyinput{width:100%;min-width:0;background:#0d1b2a;color:#deebfb;border:1px solid #365677;border-radius:8px;padding:7px 8px;font:13px "Segoe UI",sans-serif}
+.keyinput::placeholder{color:#5f7895}.keyinput:focus{outline:2px solid #5796df;outline-offset:1px}.keyinput:disabled{opacity:.55}
+.keyactions{display:flex;gap:12px;align-items:center;padding:0 22px 16px}.keyactions .secondary{padding:8px 14px;font-size:13px}
 .composer{display:flex;gap:8px;padding:0 22px 18px}.composer input{flex:1;min-width:0;border:1px solid #344861;border-radius:9px;padding:10px 12px;background:#0e1826;color:var(--text);font:inherit}.composer button{padding:9px 15px;font-size:13px}
 @media(max-width:760px){.shell{grid-template-columns:1fr}.rail{border-right:0;border-bottom:1px solid var(--line);padding:18px 22px;gap:12px}.steps,.hintbox,.shortcuts{display:none}.main{padding:22px 18px}.top{gap:10px}h2#statusTitle{font-size:24px}.timer{display:none}.transcript{max-height:46vh}.modelgrid{grid-template-columns:1fr}}
 </style>
@@ -1103,6 +1178,16 @@ button.secondary{border:1px solid #38516f;border-radius:11px;padding:11px 20px;c
         <label class="modelfield" for="taskModelPick">任务规划 / 自动操作<select id="taskModelPick" class="modelpick" data-field="provider" aria-label="任务规划模型"></select><span class="mhint" id="taskModelHint"></span></label>
         <label class="modelfield" for="escalationModelPick">连续卡住时自动升级<select id="escalationModelPick" class="modelpick" data-field="escalation_provider" aria-label="难题升级模型"></select><span class="mhint" id="escalationModelHint"></span></label>
       </div>
+    </section>
+    <section class="modelpanel keypanel" aria-labelledby="apiKeyTitle">
+      <div class="modelhead"><span class="eyebrow">API</span><h3 id="apiKeyTitle">API 密钥</h3><span class="mini">只保存在这台电脑（Windows 加密） · 留空不改 · 对话中不能修改</span></div>
+      <div class="modelgrid">
+        <label class="modelfield" for="key_dashscope">通义千问 / DashScope<input id="key_dashscope" class="keyinput" data-env="DASHSCOPE_API_KEY" data-vendor="dashscope" type="password" autocomplete="new-password" placeholder="粘贴 API Key" spellcheck="false"><span class="mhint" id="keyHint_dashscope">未配置</span></label>
+        <label class="modelfield" for="key_deepseek">DeepSeek<input id="key_deepseek" class="keyinput" data-env="DEEPSEEK_API_KEY" data-vendor="deepseek" type="password" autocomplete="new-password" placeholder="粘贴 API Key" spellcheck="false"><span class="mhint" id="keyHint_deepseek">未配置</span></label>
+        <label class="modelfield" for="key_gemini">Gemini<input id="key_gemini" class="keyinput" data-env="GEMINI_API_KEY" data-vendor="gemini" type="password" autocomplete="new-password" placeholder="粘贴 API Key" spellcheck="false"><span class="mhint" id="keyHint_gemini">未配置</span></label>
+        <label class="modelfield" for="key_openai">OpenAI<input id="key_openai" class="keyinput" data-env="OPENAI_API_KEY" data-vendor="openai" type="password" autocomplete="new-password" placeholder="粘贴 API Key" spellcheck="false"><span class="mhint" id="keyHint_openai">未配置</span></label>
+      </div>
+      <div class="keyactions"><button class="secondary" id="saveApiKeys" type="button">保存 API 密钥</button><span class="mini" id="keySaveState" aria-live="polite"></span></div>
     </section>
     <section class="panel" aria-label="开始实时对话">
       <div class="scope"><label for="privacy">操作窗口</label><select id="privacy"><option value="">整个屏幕</option></select></div>
@@ -1151,6 +1236,7 @@ async function api(path, opts={}){
 }
 function showError(text){$('errorBox').textContent=text||'';$('errorBox').classList.toggle('on',!!text)}
 const MODEL_FIELDS=[['liveModelPick','live_provider','liveModelHint'],['taskModelPick','provider','taskModelHint'],['escalationModelPick','escalation_provider','escalationModelHint']];
+const KEY_FIELDS=[['key_dashscope','dashscope','keyHint_dashscope'],['key_deepseek','deepseek','keyHint_deepseek'],['key_gemini','gemini','keyHint_gemini'],['key_openai','openai','keyHint_openai']];
 function fillModelPicker(s){
  const active=['starting','live','stopping'].includes(s.phase);
  for(const [id,field,hintId] of MODEL_FIELDS){
@@ -1167,6 +1253,12 @@ function fillModelPicker(s){
   hint.textContent=row?(row.hint||''):'当前配置（自定义）';
  }
 }
+function fillApiKeyState(s){
+ const active=['starting','live','stopping'].includes(s.phase);
+ const status=(s.config&&s.config.api_keys)||{};
+ for(const [id,vendor,hintId] of KEY_FIELDS){$(id).disabled=active;$(hintId).textContent=status[vendor]?'已配置（留空则保持不变）':'未配置'}
+ $('saveApiKeys').disabled=active;
+}
 function render(s){
  latest=s;
  document.body.className='phase-'+(s.phase||'idle');
@@ -1180,6 +1272,7 @@ function render(s){
  $('cfg').textContent=s.config.live_provider||'未配置';
  const active=['starting','live','stopping'].includes(s.phase);
  fillModelPicker(s);
+ fillApiKeyState(s);
  $('start').disabled=active||!!s.config_error;
  $('stop').disabled=!active;
  $('consent').disabled=active;
@@ -1257,6 +1350,16 @@ $('noSafety').addEventListener('change',async()=>{const unrestricted=$('noSafety
 document.querySelectorAll('.modelpick').forEach(sel=>sel.addEventListener('change',async()=>{
  try{const data=await api('/api/model',{method:'POST',body:{field:sel.dataset.field,value:sel.value}});showError('');if(data.state)render(data.state)}catch(e){showError(e.message);refresh(true)}
 }));
+$('saveApiKeys').addEventListener('click',async()=>{
+ const pending=KEY_FIELDS.map(([id])=>({input:$(id),env:$(id).dataset.env,value:$(id).value.trim()})).filter(x=>x.value);
+ if(!pending.length){showError('请先在 API 密钥栏里填入密钥。');return}
+ $('saveApiKeys').disabled=true;
+ try{
+  for(const item of pending){await api('/api/key',{method:'POST',body:{env:item.env,value:item.value}});item.input.value=''}
+  showError('');$('keySaveState').textContent='已保存（下次连接生效）';await refresh(true)
+ }catch(e){showError(e.message);await refresh(true)}
+ finally{$('saveApiKeys').disabled=false}
+});
 $('allow').addEventListener('click',async()=>{ $('allow').disabled=true;$('deny').disabled=true;try{await api('/api/confirm',{method:'POST',body:{allow:true}})}catch(e){showError(e.message)}refresh(true)});
 $('deny').addEventListener('click',async()=>{ $('allow').disabled=true;$('deny').disabled=true;try{await api('/api/confirm',{method:'POST',body:{allow:false}})}catch(e){showError(e.message)}refresh(true)});
 window.addEventListener('focus',()=>{if(window.innerWidth>=760)setTimeout(()=>{const t=$('taskText');if(t&&!t.disabled)t.focus()},80)});

@@ -127,6 +127,12 @@ def _secret_env_names() -> set[str]:
 def configured_secrets() -> list[str]:
     """Values of every key env var that is set, longest first."""
     values = {os.environ.get(n, "") for n in _secret_env_names()}
+    try:
+        from .api_keys import stored_values
+
+        values.update(stored_values())
+    except Exception:
+        pass
     return sorted((v for v in values if len(v) >= _MIN_SECRET_LEN), key=len, reverse=True)
 
 
