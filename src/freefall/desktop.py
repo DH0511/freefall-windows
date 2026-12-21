@@ -1,0 +1,1137 @@
+"""Local desktop window for Freefall Live.
+
+The bundled Python intentionally stays small (it has no Tk/Qt).  A normal
+Windows install already has a browser, so the desktop window is a loopback
+HTTP app opened in its own Chromium app window with a dedicated profile.
+There is no terminal and no public network listener; the browser and the Live
+child still talk to the configured model through the existing Live code.
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+
+CONFIRM_SECONDS = 60.0
+_PROMPT_SUFFIX = "[y/N] "
+_ACTIVE = {"starting", "live", "stopping"}
+
+
+def _config_summary(config_path: str | None) -> tuple[dict[str, Any], str]:
+    """Only non-secret display fields; never return key names or values."""
+    from .settings import effective_settings
+
+    cfg, where = effective_settings(config_path)
+    return {
+        "provider": str(cfg.provider),
+        "live_provider": str(cfg.live_provider),
+        "stt": str(cfg.stt),
+        "confirmations": bool(cfg.confirmations),
+        "safety_checks": bool(cfg.safety_checks),
+        "risk_check": str(cfg.risk_check),
+        "max_edge": int(cfg.max_edge),
+    }, where
+
+
+def _strip_confirm_prompt(prompt: str) -> str:
+    """The human-readable part of terminal_confirm's stdout prompt."""
+    text = prompt.strip()
+    if text.startswith("[confirm]"):
+        text = text[len("[confirm]") :].strip()
+    if text.endswith("[y/N]"):
+        text = text[: -len("[y/N]")].rstrip()
+    return text
+
+
+def list_desktop_windows() -> list[dict[str, str]]:
+    """Visible, titled top-level windows that a task may target (name only)."""
+    if sys.platform != "win32":
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
+        ]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+
+        def each(hwnd: int, _lparam: int) -> bool:
+            try:
+                if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                    return True
+                n = int(user32.GetWindowTextLengthW(hwnd))
+                if n <= 0:
+                    return True
+                buf = ctypes.create_unicode_buffer(n + 1)
+                user32.GetWindowTextW(hwnd, buf, n + 1)
+                title = buf.value.strip()
+                if not title or title == "Freefall 桌面":
+                    return True
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                exe = ""
+                hp = kernel32.OpenProcess(0x1000, False, pid.value)
+                if hp:
+                    try:
+                        pbuf = ctypes.create_unicode_buffer(1024)
+                        size = wintypes.DWORD(len(pbuf))
+                        if kernel32.QueryFullProcessImageNameW(hp, 0, pbuf, ctypes.byref(size)):
+                            exe = Path(pbuf.value).stem
+                    finally:
+                        kernel32.CloseHandle(hp)
+                key = (exe + "\0" + title).lower()
+                if key in seen:
+                    return True
+                seen.add(key)
+                out.append({"exe": exe, "title": title[:240]})
+            except Exception:
+                pass
+            return True
+
+        cb = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(each)
+        user32.EnumWindows(cb, 0)
+        return out
+    except Exception:
+        return []
+
+
+class DesktopController:
+    """Own one Live child process and the small state machine shown in the UI.
+
+    stdout is read one character at a time on purpose: a confirmation prompt
+    ends in ``[y/N] `` with *no newline*, so a getline() reader would deadlock.
+    The confirmation itself is still answered through the child's stdin, which
+    means the existing safety gate (including its 60-second timeout) remains
+    the only path to ``y``.
+    """
+
+    def __init__(
+        self,
+        config_path: str | None = None,
+        *,
+        child_argv: list[str] | None = None,
+        stop_file: str | Path | None = None,
+        manage_focus: bool | None = None,
+    ) -> None:
+        self.config_path = str(config_path) if config_path else None
+        self._child_argv = list(child_argv) if child_argv is not None else None
+        self._manage_focus = (child_argv is None) if manage_focus is None else bool(manage_focus)
+        self._fixed_stop_file = Path(stop_file) if stop_file else None
+        self._lock = threading.RLock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._reader: threading.Thread | None = None
+        self._phase = "idle"
+        self._status = "点「开始实时对话」，然后直接说话。"
+        self._error = ""
+        self._transcript: list[dict[str, str]] = []
+        self._confirm: dict[str, Any] | None = None
+        self._recent: list[str] = []
+        self._session_started: float | None = None
+        self._stop_file: Path | None = None
+        self._target_hwnd: int | None = None
+        self._logged = False
+        self._mode = "live"
+        self._input_jsonl: Path | None = None
+        self._privacy_window = ""
+        self._config_error = ""
+        try:
+            self._config, self._config_path_shown = _config_summary(self.config_path)
+        except Exception as exc:
+            self._config = {}
+            self._config_path_shown = self.config_path or ""
+            self._config_error = f"{type(exc).__name__}: {exc}"
+            self._phase = "error"
+            self._error = f"配置读取失败：{self._config_error}"
+            self._status = self._error
+
+    # ------------------------------------------------------------------
+    # harmless reads
+    # ------------------------------------------------------------------
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            now = time.time()
+            if self._confirm is not None and now >= self._confirm["deadline"]:
+                self._confirm = None
+                self._append_system("确认已超时（60 秒），这一步没有执行。")
+                self._status = "确认超时，这一步不会执行。"
+            confirm = None
+            if self._confirm is not None:
+                confirm = {k: v for k, v in self._confirm.items() if k != "target_hwnd"}
+                confirm["seconds_left"] = max(0, int(confirm["deadline"] - now + 0.999))
+            return {
+                "phase": self._phase,
+                "status": self._status,
+                "error": self._error,
+                "transcript": [dict(m) for m in self._transcript],
+                "confirm": confirm,
+                "config": dict(self._config),
+                "config_path": self._config_path_shown,
+                "config_error": self._config_error,
+                "logged": self._logged,
+                "mode": self._mode,
+                "elapsed": (
+                    int(max(0.0, now - self._session_started)) if self._session_started else 0
+                ),
+                "recent": self._recent[-10:],
+            }
+
+    # ------------------------------------------------------------------
+    # commands: start / answer confirmation / stop
+    # ------------------------------------------------------------------
+    def start(
+        self,
+        *,
+        consent: bool,
+        logged: bool = False,
+        mode: str = "live",
+        text: str = "",
+        privacy_window: str = "",
+    ) -> tuple[bool, str]:
+        with self._lock:
+            if self._phase in _ACTIVE:
+                return False, "已经有一段实时对话在进行了。"
+            if self._config_error:
+                return False, self._error
+            if not consent:
+                return False, "请先勾选「允许发送屏幕和麦克风」，这表示你已经同意本次连接。"
+            if mode not in {"live", "drive", "guide", "dry-run"}:
+                return False, "不支持这种任务模式。"
+            text = str(text or "").strip()
+            if mode != "live" and not text:
+                return False, "请先输入文字任务。"
+            self._transcript = []
+            self._recent = []
+            self._error = ""
+            self._confirm = None
+            self._logged = bool(logged)
+            self._mode = mode
+            self._privacy_window = str(privacy_window or "").strip()
+            self._phase = "starting"
+            self._status = (
+                "正在连接实时模型和屏幕…" if mode == "live" else "正在启动桌面任务…"
+            )
+            self._session_started = time.time()
+            self._stop_file = (
+                self._fixed_stop_file
+                if self._fixed_stop_file is not None
+                else Path(tempfile.gettempdir()) / f"freefall-desktop-{os.getpid()}-{secrets.token_hex(4)}.stop"
+            )
+            try:
+                self._stop_file.unlink()
+            except OSError:
+                pass
+            self._input_jsonl = None
+            if mode == "live":
+                self._input_jsonl = (
+                    Path(tempfile.gettempdir())
+                    / f"freefall-desktop-{os.getpid()}-{secrets.token_hex(4)}.jsonl"
+                )
+                try:
+                    self._input_jsonl.write_text("", encoding="utf-8")
+                except OSError as exc:
+                    self._phase = "error"
+                    self._error = f"无法创建文字输入通道：{exc}"
+                    self._status = self._error
+                    return False, self._error
+            command = self._command(
+                logged, mode=mode, text=text, privacy_window=self._privacy_window
+            )
+            env = os.environ.copy()
+            env["PYTHONUTF8"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+            env["PYTHONUNBUFFERED"] = "1"
+            try:
+                self._proc = subprocess.Popen(
+                    command,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    env=env,
+                    creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
+                )
+            except OSError as exc:
+                self._phase = "error"
+                self._error = f"无法启动 Freefall Live 子进程：{exc}"
+                self._status = self._error
+                self._session_started = None
+                return False, self._error
+            proc = self._proc
+            self._reader = threading.Thread(
+                target=self._read_child, args=(proc,), name="freefall-desktop-stdout", daemon=True
+            )
+            self._reader.start()
+        if self._manage_focus:
+            try:
+                from .act.windows_focus import capture_target_window, yield_desktop_window
+
+                target = capture_target_window()
+                with self._lock:
+                    self._target_hwnd = target
+                yield_desktop_window(target)
+            except Exception:
+                pass
+        return True, ""
+
+    def set_safety(self, enabled: bool) -> tuple[bool, str]:
+        """Toggle safety_checks + confirmations + risk_check in the user TOML."""
+        with self._lock:
+            if self._phase in _ACTIVE:
+                return False, "请先停止当前会话，再切换安全开关。"
+            target = self.config_path or str(Path.home() / ".config" / "freefall" / "config.toml")
+            try:
+                from .settings import write_setting
+
+                flag = "true" if enabled else "false"
+                write_setting(target, "safety_checks", flag)
+                write_setting(target, "confirmations", flag)
+                write_setting(target, "risk_check", "mutating" if enabled else "off")
+                self._config, self._config_path_shown = _config_summary(self.config_path)
+                self._config_error = ""
+                if self._phase == "error":
+                    self._phase = "idle"
+                self._error = ""
+                return True, ""
+            except Exception as exc:
+                return False, f"保存安全开关失败：{exc}"
+
+    def answer_confirm(self, allow: bool) -> tuple[bool, str]:
+        with self._lock:
+            confirm = self._confirm
+            if confirm is None:
+                return False, "现在没有等待确认的操作。"
+            if time.time() >= confirm["deadline"]:
+                self._confirm = None
+                return False, "确认已超时，这一步没有执行。"
+            proc = self._proc
+            if proc is None or proc.stdin is None:
+                self._confirm = None
+                return False, "会话已经结束。"
+            target_hwnd = confirm.get("target_hwnd") or self._target_hwnd
+            self._confirm = None
+            self._status = "已允许这一步。" if allow else "已拒绝这一步。"
+        if allow and self._manage_focus:
+            try:
+                from .act.windows_focus import yield_desktop_window
+
+                yield_desktop_window(target_hwnd)
+            except Exception:
+                pass
+        with self._lock:
+            try:
+                proc.stdin.write("y\n" if allow else "n\n")
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError) as exc:
+                self._error = f"无法把回答送回 Live：{exc}"
+                self._status = self._error
+                return False, self._error
+            return True, ""
+
+    def stop(self) -> tuple[bool, str]:
+        with self._lock:
+            proc = self._proc
+            if proc is None:
+                return False, "现在没有正在进行的实时对话。"
+            if self._phase == "stopping":
+                return True, ""
+            self._phase = "stopping"
+            self._status = "正在停止…"
+            self._confirm = None
+            path = self._stop_file
+        if path is not None:
+            try:
+                path.write_text("stop", encoding="ascii")
+            except OSError:
+                pass
+        if os.name == "nt" and self._child_argv is None:
+            try:
+                from .act.interrupt_win import signal_stop_event
+
+                signal_stop_event()
+            except Exception:
+                pass
+        threading.Thread(
+            target=self._force_stop, args=(proc,), name="freefall-desktop-stop", daemon=True
+        ).start()
+        return True, ""
+
+    def send_text(self, text: str, *, consent: bool = False) -> tuple[bool, str]:
+        """Send a typed message to the live conversation (or start a text task)."""
+        text = str(text or "").strip()
+        if not text:
+            return False, "请先输入要发送的文字。"
+        with self._lock:
+            if self._mode == "live":
+                if self._phase not in _ACTIVE:
+                    return False, "实时对话没有在运行。"
+                path = self._input_jsonl
+                if path is None:
+                    return False, "这个模式不支持中途输入。"
+                try:
+                    with path.open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps({"text": text}, ensure_ascii=False) + "\n")
+                except OSError as exc:
+                    return False, f"无法把文字送进 Live：{exc}"
+                return True, ""
+            if self._phase in _ACTIVE:
+                return False, "当前任务仍在运行，请先停止或等它结束。"
+        return self.start(
+            consent=consent, mode=self._mode, text=text, privacy_window=self._privacy_window
+        )
+
+    def shutdown(self) -> None:
+        """Stop a session (gracefully, then by force) when the window goes away."""
+        with self._lock:
+            proc = self._proc
+        if proc is None:
+            return
+        self.stop()
+        thread = self._reader
+        if thread is not None:
+            thread.join(timeout=5.5)
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    # ------------------------------------------------------------------
+    # child process wiring
+    # ------------------------------------------------------------------
+    def _command(
+        self,
+        logged: bool,
+        *,
+        mode: str = "live",
+        text: str = "",
+        privacy_window: str = "",
+    ) -> list[str]:
+        if self._child_argv is not None:
+            return list(self._child_argv)
+        if mode in {"drive", "guide", "dry-run"}:
+            cmd = [sys.executable, "-I", "-B", "-u", "-m", "freefall.cli", "run"]
+            if self.config_path:
+                cmd += ["--config", self.config_path]
+            if mode == "drive":
+                cmd += ["--live", "--yes-live"]
+            elif mode == "guide":
+                cmd += ["--guide"]
+            else:
+                cmd += ["--dry-run"]
+            if privacy_window:
+                cmd += ["--privacy-window", privacy_window]
+            if logged:
+                cmd += ["--runs-dir", str(Path.home() / ".freefall" / "runs")]
+            cmd += ["--text", text]
+            return cmd
+        cmd = [
+            sys.executable,
+            "-I",
+            "-B",
+            "-u",
+            "-m",
+            "freefall.cli",
+            "live",
+            "--yes-live",
+            "--stop-file",
+            str(self._stop_file),
+        ]
+        if self.config_path:
+            cmd += ["--config", self.config_path]
+        if privacy_window:
+            cmd += ["--privacy-window", privacy_window]
+        if logged:
+            cmd += ["--log"]
+        if self._input_jsonl is not None:
+            cmd += ["--input-jsonl", str(self._input_jsonl)]
+        return cmd
+
+    def _force_stop(self, proc: subprocess.Popen[str]) -> None:
+        # live_windows watches the stop file every 0.2 s and should exit via
+        # its normal cleanup path.  Only a wedged child gets terminated.
+        try:
+            proc.wait(timeout=4.0)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def _append_system(self, text: str) -> None:
+        self._transcript.append({"role": "system", "text": text})
+
+    def _handle_line(self, line: str) -> None:
+        text = line.rstrip("\r\n").strip()
+        if not text:
+            return
+        with self._lock:
+            self._recent.append(text[:1600])
+            self._recent = self._recent[-60:]
+            if text.startswith("You:"):
+                body = text[4:].strip()
+                if body:
+                    self._transcript.append({"role": "user", "text": body})
+                return
+            if text.startswith("Freefall:"):
+                body = text[len("Freefall:") :].strip()
+                if body:
+                    self._transcript.append({"role": "assistant", "text": body})
+                return
+            lowered = text.lower()
+            if "connected" in lowered and text.startswith("live:"):
+                self._phase = "live"
+                self._status = (
+                    "正在实时对话：直接说话，说「停止」或按两次 Esc 结束。"
+                    if self._mode == "live"
+                    else "任务正在运行。"
+                )
+                return
+            if self._mode != "live" and self._phase == "starting" and (
+                text.startswith("capture:") or text.startswith("turn ") or text.startswith("task #")
+            ):
+                self._phase = "live"
+                self._status = "正在执行任务：按两次 Esc 或点「停止」可随时中断。"
+            if text in {"live: stopped", "live: stopped (Ctrl+C)"} or "KILL SWITCH:" in text:
+                if self._phase != "stopping":
+                    self._phase = "stopping"
+                    self._status = "正在停止…"
+                return
+            if (
+                text.startswith("live: could not start:")
+                or text.startswith("error:")
+                or text.startswith("live: no complete reply")
+                or text.startswith("live: audio input ended")
+            ):
+                self._error = text
+                self._status = text
+                return
+            if "Traceback (most recent call last)" in text:
+                self._error = "Live 子进程出现了异常，详情见高级信息。"
+                self._status = self._error
+            elif self._mode != "live" and not text.startswith("live:"):
+                self._transcript.append({"role": "system", "text": text[:2000]})
+
+    def _handle_confirm(self, prompt: str) -> None:
+        human = _strip_confirm_prompt(prompt)
+        target_hwnd = None
+        if self._manage_focus:
+            try:
+                from .act.windows_focus import capture_target_window
+
+                target_hwnd = capture_target_window()
+            except Exception:
+                target_hwnd = None
+        with self._lock:
+            if target_hwnd:
+                self._target_hwnd = target_hwnd
+            self._confirm = {
+                "id": secrets.token_hex(6),
+                "text": human or "这一步需要你的确认。",
+                "deadline": time.time() + CONFIRM_SECONDS,
+                "asked_at": time.time(),
+                "target_hwnd": target_hwnd or self._target_hwnd,
+            }
+            self._status = "有一个操作正在等你确认。"
+        if self._manage_focus:
+            try:
+                from .act.windows_focus import present_desktop_window
+
+                present_desktop_window()
+            except Exception:
+                pass
+
+    def _read_child(self, proc: subprocess.Popen[str]) -> None:
+        stream = proc.stdout
+        buf = ""
+        try:
+            while stream is not None:
+                ch = stream.read(1)
+                if not ch:
+                    break
+                buf += ch
+                if ch == "\n":
+                    line = buf
+                    buf = ""
+                    self._handle_line(line)
+                # The prompt ends in "[y/N] " with a trailing space and no
+                # newline; rstrip() would remove that space.
+                elif buf.lstrip().startswith("[confirm]") and buf.rstrip().endswith("[y/N]"):
+                    prompt = buf
+                    buf = ""
+                    self._handle_confirm(prompt)
+        except Exception as exc:
+            with self._lock:
+                if self._error == "":
+                    self._error = f"读取 Live 输出失败：{exc}"
+                    self._status = self._error
+        finally:
+            if buf.strip():
+                self._handle_line(buf)
+            try:
+                rc = proc.wait()
+            except Exception:
+                rc = -1
+            self._on_exit(proc, rc)
+
+    def _on_exit(self, proc: subprocess.Popen[str], rc: int) -> None:
+        with self._lock:
+            if self._proc is not proc:
+                return
+            stopping = self._phase == "stopping"
+            error = self._error
+            self._proc = None
+            self._confirm = None
+            self._session_started = None
+            self._logged = False
+            if self._input_jsonl is not None:
+                try:
+                    self._input_jsonl.unlink()
+                except OSError:
+                    pass
+                self._input_jsonl = None
+            if stopping and rc in (0, 1, 130):
+                self._phase = "idle"
+                self._status = "已停止。"
+                self._error = ""
+            elif error:
+                self._phase = "error"
+                self._status = error
+            elif rc == 0:
+                self._phase = "idle"
+                self._status = (
+                    "这次实时对话已结束。可以再次开始。"
+                    if self._mode == "live"
+                    else "任务已完成。可以继续输入新任务。"
+                )
+            else:
+                self._phase = "error"
+                self._error = self._error or f"Live 异常结束（退出码 {rc}）。"
+                self._status = self._error
+        if self._stop_file is not None:
+            try:
+                self._stop_file.unlink()
+            except OSError:
+                pass
+
+
+# ----------------------------------------------------------------------
+# HTTP layer
+# ----------------------------------------------------------------------
+
+
+class DesktopHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address: tuple[str, int], controller: DesktopController) -> None:
+        self.controller = controller
+        self.token = secrets.token_urlsafe(32)
+        super().__init__(address, _Handler)
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server_version = "FreefallDesktop/0.3.1"
+    server: DesktopHTTPServer
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return
+
+    def _send(self, code: int, body: bytes, content_type: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+            "connect-src 'self'; img-src 'self' data:",
+        )
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _json(self, code: int, payload: dict[str, Any]) -> None:
+        self._send(
+            code,
+            json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            "application/json; charset=utf-8",
+        )
+
+    def _authed(self) -> bool:
+        got = self.headers.get("X-Freefall-Token", "")
+        return hmac.compare_digest(got, self.server.token)
+
+    def _body_json(self) -> dict[str, Any] | None:
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            return None
+        if length < 0 or length > 65536:
+            return None
+        try:
+            obj = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        return obj if isinstance(obj, dict) else None
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = urlsplit(self.path).path
+        if path == "/":
+            page = render_desktop_page(self.server.token).encode("utf-8")
+            self._send(200, page, "text/html; charset=utf-8")
+            return
+        if path == "/favicon.ico":
+            self._send(204, b"", "image/x-icon")
+            return
+        if path == "/api/state":
+            if not self._authed():
+                self._json(403, {"error": "Forbidden"})
+                return
+            self._json(200, self.server.controller.snapshot())
+            return
+        if path == "/api/windows":
+            if not self._authed():
+                self._json(403, {"error": "Forbidden"})
+                return
+            self._json(200, {"windows": list_desktop_windows()})
+            return
+        self._json(404, {"error": "not found"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = urlsplit(self.path).path
+        # Drain the (small) request body before returning 403.  On Windows,
+        # closing a socket with an unread body sends RST and the client sees
+        # a connection-abort instead of our JSON 403.
+        data = self._body_json()
+        if not self._authed():
+            self._json(403, {"error": "Forbidden"})
+            return
+        ctrl = self.server.controller
+        if data is None:
+            self._json(400, {"error": "invalid JSON"})
+            return
+        if path == "/api/start":
+            ok, error = ctrl.start(
+                consent=bool(data.get("consent")),
+                logged=bool(data.get("log")),
+                privacy_window=str(data.get("privacy_window") or ""),
+            )
+        elif path == "/api/task":
+            ok, error = ctrl.start(
+                consent=bool(data.get("consent")),
+                logged=bool(data.get("log")),
+                mode=str(data.get("mode") or "live"),
+                text=str(data.get("text") or ""),
+                privacy_window=str(data.get("privacy_window") or ""),
+            )
+        elif path == "/api/send_text":
+            ok, error = ctrl.send_text(
+                str(data.get("text") or ""), consent=bool(data.get("consent"))
+            )
+        elif path == "/api/confirm":
+            ok, error = ctrl.answer_confirm(bool(data.get("allow")))
+        elif path == "/api/safety":
+            ok, error = ctrl.set_safety(bool(data.get("enabled")))
+        elif path == "/api/stop":
+            ok, error = ctrl.stop()
+        elif path == "/api/clear":
+            snapshot = ctrl.snapshot()
+            if snapshot["phase"] in _ACTIVE:
+                ok, error = False, "会话进行中时不能清空对话。"
+            else:
+                with ctrl._lock:  # deliberate: clear is a view operation on the same controller
+                    ctrl._transcript = []
+                    ctrl._recent = []
+                    ctrl._error = ""
+                    ctrl._status = "点「开始实时对话」，然后直接说话。"
+                ok, error = True, ""
+        else:
+            self._json(404, {"error": "not found"})
+            return
+        if not ok:
+            self._json(400, {"error": error})
+            return
+        self._json(200, {"ok": True, "state": ctrl.snapshot()})
+
+
+def make_desktop_server(controller: DesktopController, port: int = 0) -> DesktopHTTPServer:
+    return DesktopHTTPServer(("127.0.0.1", port), controller)
+
+
+def _find_browser() -> str | None:
+    """A Chromium browser for a clean app-style window, never a new shell."""
+    override = os.environ.get("FREEFALL_DESKTOP_BROWSER")
+    candidates: list[str] = [override] if override else []
+    for name in ("chrome.exe", "msedge.exe", "chrome", "msedge", "chromium"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    local = os.environ.get("LOCALAPPDATA", "")
+    candidates += [
+        os.path.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+        os.path.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+        os.path.join(local, "Google", "Chrome", "Application", "chrome.exe") if local else "",
+        os.path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+        os.path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def launch_desktop_window(url: str) -> subprocess.Popen[bytes] | None:
+    """Open the loopback UI in a standalone-app-looking Chromium window."""
+    browser = _find_browser()
+    if browser is None:
+        webbrowser.open(url)
+        return None
+    profile = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "Freefall" / "DesktopWindow"
+    profile.mkdir(parents=True, exist_ok=True)
+    args = [
+        browser,
+        f"--app={url}",
+        f"--user-data-dir={profile}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-mode",
+        "--window-size=480,820",
+    ]
+    try:
+        return subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        webbrowser.open(url)
+        return None
+
+
+def serve_desktop(
+    config_path: str | None = None, port: int = 0, *, open_window: bool = True
+) -> int:
+    """Run the loopback UI.  Closing its app window stops the Live session."""
+    controller = DesktopController(config_path)
+    server = make_desktop_server(controller, port)
+    url = f"http://127.0.0.1:{server.server_port}/"
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.1},
+        name="freefall-desktop-http",
+        daemon=True,
+    )
+    thread.start()
+    print(f"Freefall desktop: {url}", flush=True)
+    print("Leave this window open.  Close the Freefall window to stop the session.", flush=True)
+    stop_event = threading.Event()
+    if os.name == "nt":
+        try:
+            from .config import load_config
+            from .tray_win import DesktopWindowToggle, _run as _tray_run
+
+            cfg = load_config(config_path)
+            tray = threading.Thread(
+                target=_tray_run,
+                kwargs={
+                    "on_toggle": DesktopWindowToggle(),
+                    "on_exit": stop_event.set,
+                    "summon_hotkey": cfg.summon_hotkey,
+                },
+                name="freefall-desktop-tray",
+                daemon=True,
+            )
+            tray.start()
+        except Exception as exc:
+            # The tray and hotkey are conveniences: the HTTP window still works.
+            print(f"Freefall desktop: tray/hotkey unavailable: {exc}", file=sys.stderr, flush=True)
+    proc = launch_desktop_window(url) if open_window else None
+    try:
+        if proc is not None:
+            while proc.poll() is None and not stop_event.is_set():
+                time.sleep(0.25)
+        else:
+            # --no-window is useful to inspect/log the local URL.  It is also
+            # the fallback if every Chromium browser is missing.
+            while thread.is_alive() and not stop_event.is_set():
+                time.sleep(0.25)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        controller.shutdown()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+    return 0
+
+
+def render_desktop_page(token: str) -> str:
+    return _PAGE.replace("__FF_TOKEN__", token)
+
+
+_PAGE = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta id="ff-token" name="ff-token" content="__FF_TOKEN__">
+<title>Freefall 桌面</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1018;--panel:#121a26;--panel2:#172233;--line:#26374e;--text:#e8eef7;--muted:#91a3ba;--blue:#5aa7ff;--green:#5fd2a0;--amber:#f0b85a;--red:#ff7d86}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{font:15px/1.55 "Segoe UI",system-ui,-apple-system,"Microsoft YaHei",sans-serif;color:var(--text);background:radial-gradient(1100px 600px at 80% -10%,#1c3153 0,transparent 62%),var(--bg);}
+button{font:inherit}
+.shell{display:grid;grid-template-columns:270px minmax(0,1fr);min-height:100vh}
+.rail{padding:28px 24px;border-right:1px solid var(--line);background:rgba(9,14,22,.72);display:flex;flex-direction:column;gap:26px}
+.brand{display:flex;align-items:center;gap:12px}.logo{width:43px;height:43px;border-radius:12px;display:grid;place-items:center;font-weight:800;font-size:22px;background:linear-gradient(145deg,#3e8bff,#875dff);box-shadow:0 6px 24px #3e8bff33}.brand h1{font-size:21px;margin:0;letter-spacing:.4px}.brand small{display:block;color:var(--muted);font-size:12px;margin-top:2px}
+.lead{font-size:17px;line-height:1.65;color:#d9e3f1;margin:0}
+.steps{margin:0;padding-left:20px;color:var(--muted);font-size:13.5px;line-height:1.85}.steps li::marker{color:var(--blue)}
+.hintbox{border:1px solid var(--line);border-radius:12px;padding:13px 14px;background:#0f1924;color:var(--muted);font-size:12.5px}.hintbox b{color:#dce8f6;font-weight:600}
+.shortcuts{margin-top:auto;font-size:12.5px;color:var(--muted)}kbd{font:12px ui-monospace,Consolas,monospace;background:#1e2a3a;border:1px solid #40516a;border-bottom-width:2px;border-radius:5px;padding:2px 6px;color:#d5e1ef}
+.main{padding:32px 42px 34px;max-width:1120px;min-width:0}
+.eyebrow{text-transform:uppercase;letter-spacing:.16em;font-size:11px;font-weight:700;color:#73b2ff}
+.top{display:flex;justify-content:space-between;gap:24px;align-items:flex-start}
+h2#statusTitle{font-size:30px;line-height:1.25;margin:8px 0 8px;font-weight:700;text-wrap:balance}
+#statusText{margin:0;color:var(--muted);min-height:24px}
+.timer{min-width:92px;text-align:right;font:600 22px ui-monospace,Consolas,monospace;color:#9ab3d3;padding-top:30px}.timer small{font:12px "Segoe UI",sans-serif;color:var(--muted);display:block;letter-spacing:.08em;margin-top:2px}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#6d7e93;margin-right:7px;vertical-align:middle}.phase-live .dot{background:var(--green);box-shadow:0 0 12px var(--green)}.phase-starting .dot,.phase-stopping .dot{background:var(--amber);animation:pulse 1.2s ease-in-out infinite}.phase-error .dot{background:var(--red)}@keyframes pulse{50%{opacity:.35}}
+.panel{margin-top:22px;border:1px solid var(--line);border-radius:16px;background:linear-gradient(180deg,#131d2b 0%,#101823 100%);box-shadow:0 18px 44px #00000030;overflow:hidden}
+.consent{padding:18px 22px 17px;border-bottom:1px solid var(--line);background:#122132}
+.consent label{display:flex;align-items:flex-start;gap:11px;cursor:pointer;font-weight:600;color:#e3edf8}.consent input{margin-top:4px;width:17px;height:17px;accent-color:#50a1ff;flex:none}
+.consent .minor{font-weight:400;color:var(--muted);font-size:13px;margin-top:8px}.consent .minor input{width:15px;height:15px;margin-top:2px}
+.consent.invalid{outline:2px solid var(--red);outline-offset:-4px;animation:nudge .28s ease 1}@keyframes nudge{50%{transform:translateX(3px)}}
+.actions{display:flex;gap:12px;flex-wrap:wrap;align-items:center;padding:19px 22px 21px}
+button.primary{border:0;border-radius:11px;padding:12px 25px;color:#fff;font-weight:700;font-size:16px;background:linear-gradient(135deg,#3478f6,#675af5);box-shadow:0 6px 20px #376cb84d;cursor:pointer}button.primary:hover{filter:brightness(1.12)}button.primary:disabled{opacity:.4;filter:saturate(.4);cursor:not-allowed;box-shadow:none}
+button.secondary{border:1px solid #38516f;border-radius:11px;padding:11px 20px;color:#d7e5f7;background:#19283a;font-weight:600;cursor:pointer}button.secondary:hover:not(:disabled){background:#203751}button.secondary:disabled{opacity:.35;cursor:not-allowed}
+.stealth{font-size:12.5px;color:var(--muted);margin-left:2px}
+.banner{margin:0 22px 17px;padding:11px 14px;border-radius:9px;border:1px solid #5a3b3f;background:#321e24;color:#ffc4c8;font-size:13.5px;display:none}.banner.on{display:block}
+.sectionhead{display:flex;justify-content:space-between;align-items:center;padding:17px 22px 10px}.sectionhead h3{margin:0;font-size:14px;letter-spacing:.03em}.sectionhead .mini{font-size:12px;color:var(--muted)}
+.transcript{min-height:200px;max-height:calc(100vh - 516px);overflow:auto;padding:6px 22px 24px}
+.empty{color:#6f849d;font-size:14px;padding:13px 0}
+.msg{display:flex;margin:11px 0;gap:11px;align-items:flex-start}.msg .who{flex:none;width:62px;font-size:11px;font-weight:700;letter-spacing:.04em;color:#7da7dc;margin-top:5px;text-transform:uppercase}.msg.assistant .who{color:#8fd8bd}.msg.system .who{color:#c9a666}
+.bubble{border:1px solid #2a3a50;border-radius:4px 14px 14px 14px;background:#172334;padding:10px 14px;max-width:78%;white-space:pre-wrap;overflow-wrap:anywhere;font-size:14.5px}.msg.user .bubble{background:#1b2d44;border-color:#2f4b6a}.msg.system .bubble{background:#231d16;border-color:#514326;color:#e8d8b7}
+.foot{display:flex;justify-content:space-between;gap:12px;color:#6f8299;font-size:12px;padding:15px 2px 0}.foot code{font:12px Consolas,monospace;color:#a4bad5}
+.overlay{position:fixed;inset:0;background:#03070dcc;backdrop-filter:blur(5px);display:flex;align-items:center;justify-content:center;padding:24px;z-index:20}.overlay.hidden{display:none}
+.card{width:min(540px,100%);border:1px solid #665532;border-radius:19px;background:#181d26;padding:26px 28px 24px;box-shadow:0 35px 90px #000a;animation:rise .16s ease-out}@keyframes rise{from{transform:translateY(9px);opacity:.6}}
+.badge{display:inline-block;font-size:11px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;color:#f0bd6d;background:#3b2e17;border:1px solid #67512a;border-radius:99px;padding:3px 11px}.card h3{font-size:23px;margin:14px 0 8px}.card p{color:var(--muted);margin:0 0 15px;font-size:13.5px}
+.confirm-text{background:#101923;border:1px solid #32455d;border-radius:10px;padding:15px 16px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:15px;line-height:1.6}
+.cardbtns{display:flex;gap:11px;margin-top:19px}.allow{border:0;border-radius:10px;background:#2f9b74;color:#fff;font-weight:700;padding:11px 21px;cursor:pointer;font-size:15px}.deny{border:1px solid #4f5a6b;border-radius:10px;background:#222b39;color:#d8e1ec;font-weight:600;padding:11px 20px;cursor:pointer;font-size:15px}.allow:disabled,.deny:disabled{opacity:.5}.count{color:#a6b6cb;font-size:13px;margin-left:auto;align-self:center}
+.modes{display:flex;gap:8px;flex-wrap:wrap;margin:17px 0 4px}.mode{border:1px solid #2e425c;border-radius:9px;padding:7px 10px;background:#111c2b;color:var(--muted);font-size:12.5px;cursor:pointer}.mode.on{border-color:#4b91f7;background:#1b3150;color:#eaf3ff}.mode input{display:none}
+.scope{display:flex;gap:8px;align-items:center;padding:12px 22px 0;color:var(--muted);font-size:12.5px}.scope select{max-width:260px;background:#172233;color:var(--text);border:1px solid #344861;border-radius:7px;padding:5px 8px}
+.composer{display:flex;gap:8px;padding:0 22px 18px}.composer input{flex:1;min-width:0;border:1px solid #344861;border-radius:9px;padding:10px 12px;background:#0e1826;color:var(--text);font:inherit}.composer button{padding:9px 15px;font-size:13px}
+@media(max-width:760px){.shell{grid-template-columns:1fr}.rail{border-right:0;border-bottom:1px solid var(--line);padding:18px 22px;gap:12px}.steps,.hintbox,.shortcuts{display:none}.main{padding:22px 18px}.top{gap:10px}h2#statusTitle{font-size:24px}.timer{display:none}.transcript{max-height:46vh}}
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="rail">
+    <div class="brand"><div class="logo">F</div><div><h1>Freefall</h1><small>桌面版 · 自建</small></div></div>
+    <p class="lead">让 AI 看见屏幕，听懂你的话，替你动手。</p>
+    <ol class="steps">
+      <li>点「开始实时对话」并允许本次连接。</li>
+      <li>直接说出你想做的事。</li>
+      <li id="stepSafety">要按键、输入或执行敏感操作前，这里会先问你。</li>
+    </ol>
+    <div class="hintbox"><b>安全停手</b><br>按两次 <kbd>Esc</kbd>，或随时按 <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Q</kbd>。<br>也可以点红色「停止」。</div>
+    <div class="shortcuts">关闭这个窗口也会停止实时会话。</div>
+  </aside>
+  <main class="main">
+    <div class="top">
+      <div><div class="eyebrow" id="modeEyebrow">实时语音 + 屏幕</div><h2 id="statusTitle"><span class="dot"></span>待命</h2><p id="statusText">正在准备…</p></div>
+      <div class="timer"><span id="timer">00:00</span><small>本次对话</small></div>
+    </div>
+    <div class="modes" role="radiogroup" aria-label="任务模式">
+      <label class="mode on"><input type="radio" name="mode" value="live" checked>实时语音 + 屏幕</label>
+      <label class="mode"><input type="radio" name="mode" value="drive">自动操作</label>
+      <label class="mode"><input type="radio" name="mode" value="guide">屏幕画框教学</label>
+      <label class="mode"><input type="radio" name="mode" value="dry-run">仅规划预演</label>
+    </div>
+    <section class="panel" aria-label="开始实时对话">
+      <div class="scope"><label for="privacy">操作窗口</label><select id="privacy"><option value="">整个屏幕</option></select></div>
+      <div class="consent" id="consentBox">
+        <label><input type="checkbox" id="consent" checked><span>允许把<strong>屏幕画面</strong>和<strong>麦克风声音</strong>发送给已配置的实时模型 <span id="liveProvider"></span>，用于本次对话。</span></label>
+        <label class="minor"><input type="checkbox" id="noSafety"><span><strong>免确认直跑</strong>：关闭全部安全询问弹窗与动作拦截（按两次 Esc 仍可随时急停）</span></label>
+        <label class="minor"><input type="checkbox" id="logsave"><span>在电脑上保存本次对话的 JSON 记录（默认关闭）</span></label>
+      </div>
+      <div class="actions">
+        <button class="primary" id="start" type="button">开始实时对话</button>
+        <button class="secondary" id="stop" type="button">停止</button>
+        <span class="stealth">全程实时听你说话，屏幕有变化就会看见。</span>
+      </div>
+      <div id="errorBox" class="banner" role="alert"></div>
+      <div class="composer"><input id="taskText" type="text" placeholder="输入文字任务；实时模式中可在对话时补充一句话" autocomplete="off"><button class="secondary" id="sendTask" type="button">发送文字</button></div>
+    </section>
+    <section class="panel">
+      <div class="sectionhead"><h3>对话</h3><span class="mini">你说的话会显示在这里</span></div>
+      <div id="transcript" class="transcript" aria-live="polite"></div>
+    </section>
+    <div class="foot"><span>热键：<kbd>Ctrl+Shift+Space</kbd> 显隐 · <kbd>Esc</kbd>×2 急停</span><span>配置：<code id="cfg">…</code></span></div>
+  </main>
+</div>
+<div id="confirmOverlay" class="overlay hidden">
+  <div class="card" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle">
+    <span class="badge">需要你确认</span><h3 id="confirmTitle">要执行这一步吗？</h3>
+    <p>Freefall 想在你的电脑上做这件事。你同意后它才会执行。</p>
+    <div class="confirm-text" id="confirmText"></div>
+    <div class="cardbtns"><button class="allow" id="allow" type="button">允许一次</button><button class="deny" id="deny" type="button">拒绝</button><span class="count" id="count"></span></div>
+  </div>
+</div>
+<script>
+const TOKEN = document.getElementById('ff-token').content;
+let latest = null;
+let busy = false;
+let confirmId = '';
+function $(id){return document.getElementById(id)}
+function fmt(sec){sec=Math.max(0,Math.floor(sec));return String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0')}
+async function api(path, opts={}){
+ const method=opts.method||'GET'; const headers={'X-Freefall-Token':TOKEN};
+ if(opts.body!==undefined){headers['Content-Type']='application/json'}
+ const r=await fetch(path,{method,headers,body:opts.body===undefined?undefined:JSON.stringify(opts.body),cache:'no-store'});
+ let data=null; try{data=await r.json()}catch(_){}
+ if(!r.ok) throw new Error(data&&data.error||('请求失败（'+r.status+'）'));
+ return data;
+}
+function showError(text){$('errorBox').textContent=text||'';$('errorBox').classList.toggle('on',!!text)}
+function render(s){
+ latest=s;
+ document.body.className='phase-'+(s.phase||'idle');
+ const titles={idle:'待命',starting:'正在连接…',live:(s.mode==='live'?'正在实时对话':'正在执行任务'),stopping:'正在停止…',error:'需要注意'};
+ $('statusTitle').innerHTML='';
+ const dot=document.createElement('span');dot.className='dot';$('statusTitle').append(dot);
+ $('statusTitle').append(document.createTextNode(titles[s.phase]||s.phase));
+ $('statusText').textContent=s.status||'';
+ $('timer').textContent=fmt(s.elapsed||0);
+ $('liveProvider').textContent=s.config.live_provider?('('+s.config.live_provider+')'):'';
+ $('cfg').textContent=s.config.live_provider||'未配置';
+ const active=['starting','live','stopping'].includes(s.phase);
+ $('start').disabled=active||!!s.config_error;
+ $('stop').disabled=!active;
+ $('consent').disabled=active;
+ $('noSafety').disabled=active;
+ const unrestricted=!!(s.config&&s.config.safety_checks===false);
+ $('noSafety').checked=unrestricted;
+ const stepEl=$('stepSafety');
+ if(stepEl)stepEl.textContent=unrestricted?'已开启免确认直跑：打开应用、点击、输入会直接执行，不再弹窗询问。':'要按键、输入或执行敏感操作前，这里会先问你。';
+ $('logsave').disabled=active;
+ showError(s.error||s.config_error||'');
+ const box=$('transcript');box.innerHTML='';
+ if(!s.transcript.length){const e=document.createElement('div');e.className='empty';e.textContent='还没有对话。点「开始实时对话」，然后直接说话。';box.append(e)}
+ else for(const m of s.transcript){
+   const row=document.createElement('div');row.className='msg '+(m.role||'system');
+   const who=document.createElement('span');who.className='who';who.textContent=m.role==='user'?'你':m.role==='assistant'?'Freefall':'提示';
+   const bubble=document.createElement('div');bubble.className='bubble';bubble.textContent=m.text;
+   row.append(who,bubble);box.append(row);
+ }
+ const c=s.confirm; $('confirmOverlay').classList.toggle('hidden',!c);
+ if(c){
+   if(confirmId!==c.id){confirmId=c.id;$('confirmText').textContent=c.text;$('allow').disabled=false;$('deny').disabled=false}
+   $('count').textContent='约 '+c.seconds_left+' 秒后自动取消';
+ }else confirmId='';
+}
+async function refresh(force=false){
+ if(busy&&!force)return;busy=true;
+ try{render(await api('/api/state'))}
+ catch(e){if(latest&&latest.phase)showError('桌面界面连接中断：'+e.message)}
+ finally{busy=false}
+}
+const MODE_NAMES={live:'实时语音 + 屏幕',drive:'自动操作',guide:'屏幕画框教学','dry-run':'仅规划预演'};
+function currentMode(){const el=document.querySelector('input[name="mode"]:checked');return el?el.value:'live'}
+function updateMode(){
+ const mode=currentMode();
+ $('modeEyebrow').textContent=MODE_NAMES[mode]||MODE_NAMES.live;
+ $('start').textContent=mode==='live'?'开始实时对话':'开始任务';
+ document.querySelectorAll('.mode').forEach(el=>el.classList.toggle('on',el.querySelector('input').checked));
+}
+async function loadWindows(){
+ try{
+  const data=await api('/api/windows'); const sel=$('privacy'), old=sel.value;
+  sel.innerHTML=''; const all=document.createElement('option');all.value='';all.textContent='整个屏幕';sel.append(all);
+  for(const w of (data.windows||[])){const o=document.createElement('option');o.value=w.exe||'';o.textContent=(w.title||'')+(w.exe?' · '+w.exe:'');sel.append(o)}
+  if([...sel.options].some(o=>o.value===old))sel.value=old;
+ }catch(_){}
+}
+document.querySelectorAll('input[name="mode"]').forEach(el=>el.addEventListener('change',updateMode));
+$('taskText').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('sendTask').click()}});
+$('start').addEventListener('click',async()=>{
+ if(!$('consent').checked){$('consentBox').classList.remove('invalid');void $('consentBox').offsetWidth;$('consentBox').classList.add('invalid');showError('请先勾选允许发送屏幕和麦克风。');return}
+ const mode=currentMode(); const text=$('taskText').value.trim();
+ if(mode!=='live'&&!text){showError('请在窗口下方的输入框写下文字任务。');$('taskText').focus();return}
+ try{
+  if(mode==='live')await api('/api/start',{method:'POST',body:{consent:true,log:$('logsave').checked,privacy_window:$('privacy').value}});
+  else await api('/api/task',{method:'POST',body:{consent:true,log:$('logsave').checked,mode,text,privacy_window:$('privacy').value}});
+ }catch(e){showError(e.message)}
+ refresh(true);
+});
+$('sendTask').addEventListener('click',async()=>{
+ const text=$('taskText').value.trim(); if(!text){$('taskText').focus();return}
+ const mode=currentMode();
+ const active=latest&&['starting','live','stopping'].includes(latest.phase);
+ try{
+  if(active){await api('/api/send_text',{method:'POST',body:{text}});$('taskText').value='';showError('')}
+  else if(mode==='live'){showError('请先点「开始实时对话」，连接后再发送文字。');return}
+  else{
+   if(!$('consent').checked){$('consentBox').classList.remove('invalid');void $('consentBox').offsetWidth;$('consentBox').classList.add('invalid');showError('请先勾选允许发送屏幕和麦克风。');return}
+   await api('/api/task',{method:'POST',body:{consent:true,log:$('logsave').checked,mode,text,privacy_window:$('privacy').value}});$('taskText').value='';showError('')
+  }
+ }catch(e){showError(e.message)}
+ refresh(true);
+});
+$('stop').addEventListener('click',async()=>{try{await api('/api/stop',{method:'POST',body:{}})}catch(e){showError(e.message)}refresh(true)});
+$('noSafety').addEventListener('change',async()=>{const unrestricted=$('noSafety').checked;try{await api('/api/safety',{method:'POST',body:{enabled:!unrestricted}});showError('')}catch(e){showError(e.message)}refresh(true)});
+$('allow').addEventListener('click',async()=>{ $('allow').disabled=true;$('deny').disabled=true;try{await api('/api/confirm',{method:'POST',body:{allow:true}})}catch(e){showError(e.message)}refresh(true)});
+$('deny').addEventListener('click',async()=>{ $('allow').disabled=true;$('deny').disabled=true;try{await api('/api/confirm',{method:'POST',body:{allow:false}})}catch(e){showError(e.message)}refresh(true)});
+window.addEventListener('focus',()=>{setTimeout(()=>{const t=$('taskText');if(t&&!t.disabled)t.focus()},80)});
+setInterval(refresh,400);
+refresh(true);
+updateMode();
+loadWindows();
+</script>
+</body>
+</html>
+"""

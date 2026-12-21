@@ -623,7 +623,15 @@ async def _run_all(args) -> dict:
     rng = random.Random(args.seed)
     stt_holder: dict = {}
     session_mod.make_stt = lambda spec, cfg: stt_holder["stt"]  # the stand-in, for this process only
-    overrides = {"provider": "fake:scripted", "decider": "fake", "runs_dir": str(runs_dir), "stt": "fake:"}
+    overrides = {
+        "provider": "fake:scripted",
+        "decider": "fake",
+        "runs_dir": str(runs_dir),
+        "stt": "fake:",
+        # This process drives only the offline simulated fixture. A user
+        # config's escalation provider must not sneak a billed call in.
+        "escalation_provider": "",
+    }
     codex_settings = None
     if args.planner == "codex-stub":
         exe, codex_settings = make_codex_stub(scratch / "codex-stub")

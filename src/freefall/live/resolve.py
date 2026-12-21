@@ -47,6 +47,19 @@ ROLE_WORDS: dict[str, set[str]] = {
     "checkbox": {"AXCheckBox"},
     "tab": {"AXTab", "AXRadioButton"},
     "menu": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"},
+    "按钮": BUTTON_ROLES,
+    "按键": BUTTON_ROLES,
+    "输入框": TEXT_ROLES,
+    "文本框": TEXT_ROLES,
+    "搜索框": TEXT_ROLES,
+    "编辑框": TEXT_ROLES,
+    "地址栏": TEXT_ROLES,
+    "复选框": {"AXCheckBox"},
+    "勾选框": {"AXCheckBox"},
+    "标签页": {"AXTab", "AXRadioButton"},
+    "选项卡": {"AXTab", "AXRadioButton"},
+    "链接": {"AXLink"},
+    "菜单": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"},
 }
 ORDINALS = {
     "first": 1,
@@ -66,6 +79,17 @@ ORDINALS = {
     "ninth": 9,
     "tenth": 10,
     "last": -1,
+    "第一个": 1,
+    "第二个": 2,
+    "第三个": 3,
+    "第四个": 4,
+    "第五个": 5,
+    "第六个": 6,
+    "第七个": 7,
+    "第八个": 8,
+    "第九个": 9,
+    "第十个": 10,
+    "最后一个": -1,
 }
 STOP = {
     "the",
@@ -96,6 +120,8 @@ STOP = {
     "open",
     "press",
     "tap",
+    "请", "帮我", "点击", "点一下", "点", "按", "按下", "打开", "选择", "输入",
+    "里的", "里面", "上面的", "下面的", "那个", "这个",
 }
 INTERACTIVE = (
     TEXT_ROLES | BUTTON_ROLES | {"AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText"}
@@ -106,6 +132,34 @@ def words(text: str) -> list[str]:
     out = []
     for w in re.findall(r"[a-z0-9]+", text.lower()):
         out.append(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
+    # Windows UIA titles are usually Chinese.  Keep a CJK run searchable by
+    # both its full meaningful core and adjacent two-character shingles.  The
+    # instruction words and role words are tokens too, so match_ax can remove
+    # them from the content while still using them to pick the right role.
+    cjk_affixes = sorted(
+        (w for w in (*ROLE_WORDS, *ORDINALS, *STOP) if re.search(r"[\u4e00-\u9fff]", w)),
+        key=len, reverse=True,
+    )
+    for run in re.findall(r"[\u4e00-\u9fff]+", text):
+        core = run
+        changed = True
+        while core and changed:
+            changed = False
+            for affix in cjk_affixes:
+                if (affix in STOP or affix in ORDINALS) and core.startswith(affix):
+                    out.append(affix)
+                    core = core[len(affix):]
+                    changed = True
+                    break
+                if (affix in ROLE_WORDS or affix in ORDINALS or affix in STOP) and core.endswith(affix):
+                    out.append(affix)
+                    core = core[:-len(affix)]
+                    changed = True
+                    break
+        if core:
+            out.append(core)
+            if len(core) > 2:
+                out.extend(core[i:i + 2] for i in range(len(core) - 1))
     return out
 
 
@@ -208,6 +262,7 @@ class ProviderGrounder:
         self.spec = spec
         self.provider = get_provider(spec, config)
         self.name = spec
+        self.zoom_enabled = bool(getattr(config, "grounder_zoom", True))
         self.calls = 0
         self.input_tokens = 0
         self.output_tokens = 0
@@ -243,8 +298,84 @@ class ProviderGrounder:
             else:
                 p = parse_line(line, width=frame.width, height=frame.height)
             if isinstance(p, Command) and p.verb in POINTER and "x" in p.args:
-                return int(p.args["x"]), int(p.args["y"])
-        return None
+                cx, cy = int(p.args["x"]), int(p.args["y"])
+                break
+        else:
+            return None
+
+        # 2-pass grounding: a cheap coarse point, then one quick look at a 2x
+        # crop around that point.  Small icons in canvas apps are often off by
+        # 15-30px at full-frame size; the zoom pass corrects that without
+        # changing where the actual click is dispatched.
+        if not getattr(self, "zoom_enabled", True) or max(frame.width, frame.height) < 640:
+            return cx, cy
+
+        from io import BytesIO
+
+        from PIL import Image
+
+        cw, ch = min(360, frame.width // 2), min(270, frame.height // 2)
+        if cw <= 0 or ch <= 0:
+            return cx, cy
+        x0 = max(0, min(frame.width - cw, cx - cw // 2))
+        y0 = max(0, min(frame.height - ch, cy - ch // 2))
+        try:
+            image = Image.open(BytesIO(frame.jpeg)).convert("RGB")
+            crop = image.crop((x0, y0, x0 + cw, y0 + ch))
+            resample = getattr(getattr(Image, "Resampling", Image), "BICUBIC")
+            crop = crop.resize((cw * 2, ch * 2), resample)
+            buf = BytesIO()
+            crop.save(buf, "JPEG", quality=85)
+        except Exception:
+            return cx, cy
+        zoom = Frame(
+            jpeg=buf.getvalue(), width=cw * 2, height=ch * 2,
+            t=frame.t, seq=frame.seq, display=frame.display, label="grounder zoom",
+        )
+        zunits = (
+            f"on a 0-{GRID} grid (0 0 top-left, {GRID} {GRID} bottom-right)"
+            if grid
+            else f"in screenshot pixels (the screenshot is {zoom.width}x{zoom.height})"
+        )
+        zprompt = (
+            f"Click the center of: {target} in this enlarged crop.\n"
+            f'Reply with exactly one line `click X Y` {zunits}, or `say "not found"` if it is not visible.\n'
+            f"This is a 2x zoom of the original {frame.width}x{frame.height} screenshot."
+        )
+        zmsgs = [
+            Message("system", "You are a GUI grounding model. Output one command line only."),
+            Message("user", zprompt),
+        ]
+        ztext = ""
+        self.calls += 1
+
+        async def consume() -> None:
+            nonlocal ztext
+            async for chunk in self.provider.stream(zmsgs, images=[zoom], max_tokens=40):
+                ztext += chunk
+
+        try:
+            async with asyncio.timeout(4):
+                await consume()
+        except Exception:
+            ztext = ""  # timeout / not found / provider error: coarse point is safe
+        finally:
+            t = getattr(self.provider, "timing", None)
+            self.input_tokens += getattr(t, "input_tokens", 0) or 0
+            self.output_tokens += getattr(t, "output_tokens", 0) or 0
+        for line in ztext.splitlines():
+            if grid:
+                p = parse_line(line, width=GRID + 1, height=GRID + 1)
+                p = grid_to_frame(p, zoom.width, zoom.height) if isinstance(p, Command) else p
+            else:
+                p = parse_line(line, width=zoom.width, height=zoom.height)
+            if isinstance(p, Command) and p.verb in POINTER and "x" in p.args:
+                fx = x0 + round(int(p.args["x"]) / 2)
+                fy = y0 + round(int(p.args["y"]) / 2)
+                if 0 <= fx < frame.width and 0 <= fy < frame.height:
+                    return fx, fy
+                break
+        return cx, cy
 
 
 AxQuery = Callable[[], Awaitable[list[dict] | None]]

@@ -317,6 +317,11 @@ class Session:
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
+        # Set only by the local Windows Live host (freefall.live_windows): a
+        # real input Executor that WireSink must use instead of its remote
+        # dry-run stand-in. Always None for app/MCP sessions.
+        self.local_executor = None
+        self.local_confirm = False
         # Live start attempts so far: a late stop of an older Live reports its
         # end only when no newer attempt came since (live_stop, public #1374).
         self.live_starts = 0
@@ -995,8 +1000,16 @@ class Session:
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
+        local_live = getattr(self, "local_executor", None) is not None
+        plan_provider = model or get_provider(provider or cfg.provider, cfg)
+        escalation_provider = None
+        if planning and model is None and provider is None and cfg.escalation_provider.strip():
+            escalation_provider = get_provider(cfg.escalation_provider, cfg)
         b = SessionBrain(
-            provider=model or get_provider(provider or cfg.provider, cfg),
+            provider=plan_provider,
+            escalation_provider=escalation_provider,
+            escalation_after=cfg.escalation_after,
+            escalation_first=cfg.escalation_first,
             decider=decision,
             ring=self.ring,
             executor=sink,
@@ -1005,7 +1018,7 @@ class Session:
             gate=WireGate(self, decision),
             printer=lambda _: None,
             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
-            elements=self.elements if self.target_app and not self.local else None,
+            elements=self.elements if ((self.target_app and not self.local) or local_live) else None,
             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
             telemetry=self.telemetry,
             frames_held=lambda: self.frames_held,
@@ -1019,15 +1032,25 @@ class Session:
                 app_response_timeout_s=cfg.app_response_timeout_s,
                 coordinate_space=cfg.coordinate_space,
                 language=cfg.stt_language,
+                custom_instructions=cfg.custom_instructions,
                 guide=guide,
                 platform=self.platform,
                 app_client=not self.local,
+                local_open=bool(local_live and sys.platform == "win32"),
+                som_overlay=cfg.som_overlay,
+                grounder_zoom=cfg.grounder_zoom,
                 background=self.mode == "background",
                 private_drive=self.mode == "drive" and self.capture_mode == "app" and bool(self.target_app),
+                # The app streams changed frames for the whole run.  The
+                # ambient watcher owns stale-plan checks in that case; the
+                # per-turn watcher is for one-shot CLI captures and otherwise
+                # mistakes the effect of our own actions (including waits)
+                # for an unexpected screen change.
+                continuous_watch=True,
                 # Drawing is a client feature: only a client that says it
                 # draws (capability `draw`) gets shapes, cards and ink.
-                draw="draw" in self.capabilities and not self.local,
-                draw_visible="draw.visible" in self.capabilities and not self.local,
+                draw=local_live or ("draw" in self.capabilities and not self.local),
+                draw_visible=local_live or ("draw.visible" in self.capabilities and not self.local),
             ),
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
@@ -1499,9 +1522,16 @@ class Session:
                         grounder = None
                 ax = self.ax_query if "ax.query" in self.capabilities else None
                 decider = get_decider(cfg.decider, cfg)
-                elements = self.elements if self.target_app and not self.local else None
+                elements = (
+                    self.elements
+                    if ((self.target_app and not self.local) or getattr(self, "local_executor", None) is not None)
+                    else None
+                )
                 resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
-                agent = LiveAgent(self, backend, resolver, decider, speak=speak)
+                agent = LiveAgent(
+                    self, backend, resolver, decider, speak=speak,
+                    custom_instructions=cfg.custom_instructions,
+                )
                 await agent.start()
                 break
             except Exception as exc:
@@ -1721,7 +1751,7 @@ class Session:
             from ..capture.gate import ChangeGate
 
             self.capture = Capturer(
-                make_backend("auto", self.cfg.exclude_bundle_ids),
+                make_backend("auto", self.cfg.exclude_bundle_ids, self.cfg.privacy_window),
                 pick_display(self.cfg.display),
                 self.clock,
                 self.ring,

@@ -322,9 +322,11 @@ def test_windows_prompt_teaches_paths_that_type_as_written():
     assert parse_line(example.group(0)).args["text"] == r"C:\Temp\new.txt"
 
 
-def test_windows_capture_never_silently_ignores_exclusions():
-    with pytest.raises(backends.CaptureError, match="exclude-app"):
-        backends.make_backend("auto", ["secret"])
+def test_windows_capture_accepts_exclusions_and_single_window_privacy():
+    backend = backends.make_backend("auto", ["secret"], "Notepad")
+    assert isinstance(backend, backends.MSSBackend)
+    assert backend._exclude == ("secret",)
+    assert backend._privacy_window == "Notepad"
 
 
 def test_cli_dry_run_on_secondary_monitor(monkeypatch, tmp_path, capsys):

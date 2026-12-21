@@ -62,3 +62,13 @@ def test_outside_inspect_does_not_report_an_unrelated_edge_control():
     call = brain.provider.calls[1]
     assert call["images"] == 1
     assert "outside the screenshot" in call["messages"][1].content
+
+
+def test_inspect_tells_the_planner_to_click_in_full_screen_coordinates():
+    brain, _ = guide_brain(["inspect 96 64 80 70\n", 'say "OK"\n'])
+    asyncio.run(brain.run("Explain the field"))
+    context = brain.provider.calls[1]["messages"][1].content
+    assert (
+        "inspected (96,64)-(128,96); "
+        "use full-screen coordinates within [96..128, 64..96] when clicking."
+    ) in context

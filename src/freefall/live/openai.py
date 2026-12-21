@@ -27,12 +27,16 @@ from .base import LiveEvent, Usage
 
 
 def usage_from(u: dict[str, Any]) -> Usage:
-    i = u.get("input_token_details") or {}
-    o = u.get("output_token_details") or {}
+    # OpenAI uses singular `*_token_details`; Qwen-Omni uses the plural
+    # `input_tokens_details` / `output_tokens_details` spelling.
+    i = u.get("input_token_details") or u.get("input_tokens_details") or {}
+    o = u.get("output_token_details") or u.get("output_tokens_details") or {}
     out = Usage(
         in_text=int(i.get("text_tokens") or 0),
         in_audio=int(i.get("audio_tokens") or 0),
-        in_image=int(i.get("image_tokens") or 0),
+        # WebRTC video input reports `video_tokens`; Qwen's image transport
+        # reports `image_tokens`. Both are billed at the image-input rate.
+        in_image=int(i.get("image_tokens") or 0) + int(i.get("video_tokens") or 0),
         out_text=int(o.get("text_tokens") or 0),
         out_audio=int(o.get("audio_tokens") or 0),
     )
@@ -197,12 +201,17 @@ class OpenAIRealtimeBackend:
                 yield LiveEvent("closed")
                 return
             kind = ev.get("type", "")
-            if kind in ("response.output_text.delta", "response.output_audio_transcript.delta"):
+            if kind in (
+                "response.output_text.delta",
+                "response.output_audio_transcript.delta",
+                "response.text.delta",  # Qwen-Omni-Realtime's text-only event name
+            ):
                 yield LiveEvent("transcript_out", text=ev.get("delta", ""))
             elif kind == "response.output_audio.delta":
                 yield LiveEvent("audio_out", audio=base64.b64decode(ev.get("delta", "")))
             elif kind == "conversation.item.input_audio_transcription.delta":
-                yield LiveEvent("transcript_in", text=ev.get("delta", ""))
+                # Qwen puts the (often still empty) delta in `text`; OpenAI in `delta`.
+                yield LiveEvent("transcript_in", text=ev.get("delta") or ev.get("text", ""))
             elif kind == "conversation.item.input_audio_transcription.completed":
                 yield LiveEvent("transcript_in", text=ev.get("transcript", ""), final=True)
             elif kind == "input_audio_buffer.speech_started":

@@ -11,6 +11,7 @@ import time
 from ctypes import wintypes
 
 from .._win32 import OUR_TAG, ensure_dpi_aware
+from . import windows_clipboard
 from .events import OSEvent
 
 INPUT_MOUSE = 0
@@ -188,8 +189,13 @@ class WindowsBackend:
     # 1,000 characters about 15 s, the Windows client's limit
     # (server/dispatch.py WINDOWS_DRIVE_TYPE_CHARS). Executor refuses longer.
     max_type_chars = 1_000
+    # Class defaults also cover tests that build a bare WindowsBackend.__new__.
+    clipboard_type = True
+    clipboard_type_threshold = 40
 
-    def __init__(self) -> None:
+    def __init__(self, *, clipboard_type: bool = True, clipboard_type_threshold: int = 40) -> None:
+        self.clipboard_type = bool(clipboard_type)
+        self.clipboard_type_threshold = clipboard_type_threshold
         ensure_dpi_aware()
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
         self._user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
@@ -227,6 +233,48 @@ class WindowsBackend:
         if vk in EXTENDED_VKS:
             flags |= KEYEVENTF_EXTENDEDKEY
         return [_key_input(vk=vk, scan=scan, flags=flags)]
+
+    def _clipboard_paste(self, text: str) -> bool:
+        """Paste long text once, restoring any previous plain-text clipboard.
+
+        Returning False means the caller should use the normal Unicode typing
+        path: the existing clipboard has a format we cannot faithfully restore,
+        or Windows refused us access. SendInput failures still raise as usual.
+        """
+        if not getattr(self, "clipboard_type", True):
+            return False
+        if len(text) < int(getattr(self, "clipboard_type_threshold", 40)):
+            return False
+        try:
+            supported, original = windows_clipboard.snapshot_text()
+        except OSError:
+            return False
+        if not supported:
+            return False
+        try:
+            windows_clipboard.set_text(text)
+        except OSError:
+            try:
+                windows_clipboard.restore_text(original)
+            except OSError:
+                pass
+            return False
+        try:
+            time.sleep(0.02)
+            vk_control, vk_v = 0x11, 0x56
+            self._dispatch(
+                self._vk_inputs(vk_control, up=False)
+                + self._vk_inputs(vk_v, up=False)
+                + self._vk_inputs(vk_v, up=True)
+                + self._vk_inputs(vk_control, up=True)
+            )
+            time.sleep(0.12)
+            return True
+        finally:
+            try:
+                windows_clipboard.restore_text(original)
+            except OSError:
+                pass
 
     def post(self, e: OSEvent) -> None:
         if e.kind == "sleep":
@@ -270,6 +318,8 @@ class WindowsBackend:
             # records dropped and repeated characters in Windows 11 Notepad while
             # SendInput accepted every record. A surrogate pair stays in one call.
             text = (e.text or "").replace("\r\n", "\n")
+            if text and self._clipboard_paste(text):
+                return
             for n, ch in enumerate(text):
                 if n:
                     time.sleep(TYPE_GAP_S)

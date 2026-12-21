@@ -33,11 +33,16 @@ param(
   [ValidatePattern('^[0-9a-fA-F]{64}$')] [string] $PythonSha256 = "9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38",
   # A full Python of the same major.minor that runs pip (CI: actions/setup-python).
   [string] $HostPython = "python",
-  [string] $Version = "0.3.0",
-  [string] $WixVersion = "5.0.2"
+  [string] $Version = "0.3.1",
+  [string] $WixVersion = "5.0.2",
+  # Local self-builds can point pip at a reachable PyPI mirror. Every wheel is
+  # still checked against the hashes in scripts\brain-lock-windows.txt.
+  [string] $IndexUrl = "https://pypi.org/simple"
 )
 
-$ErrorActionPreference = "Stop"
+# Windows PowerShell 5.1 reports native progress on stderr as terminating
+# errors under "Stop"; every native exit code below is checked explicitly.
+$ErrorActionPreference = if ($PSVersionTable.PSEdition -eq "Core") { "Stop" } else { "Continue" }
 Set-StrictMode -Version Latest
 
 $Here = $PSScriptRoot
@@ -56,6 +61,7 @@ Write-Host "1/4 client (release)"
 # start there. The CI runners have it installed, so only the import check
 # below catches that.
 $CargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
+$CargoTarget = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root "clients\target" }
 $PreviousRustFlags = $env:RUSTFLAGS
 try {
   $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$Root=freefall --remap-path-prefix=$CargoHome=cargo"
@@ -64,14 +70,14 @@ try {
 } finally {
   $env:RUSTFLAGS = $PreviousRustFlags
 }
-Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-windows.exe") -Destination (Join-Path $Stage "bin")
+Copy-Item -LiteralPath (Join-Path $CargoTarget "release\freefall-windows.exe") -Destination (Join-Path $Stage "bin")
 & $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\freefall-windows.exe")
 if ($LASTEXITCODE -ne 0) { throw "the client needs a Visual C++ runtime DLL (see above)" }
 
 Write-Host "2/4 python.org embeddable Python $PythonVersion, checked and signed"
 $PythonUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
 $Archive = Join-Path $Out "python-embed.zip"
-Invoke-WebRequest -Uri $PythonUrl -OutFile $Archive -UseBasicParsing
+if (-not (Test-Path -LiteralPath $Archive)) { Invoke-WebRequest -Uri $PythonUrl -OutFile $Archive -UseBasicParsing }
 $Actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $Archive).Hash
 if ($Actual -ne $PythonSha256.ToUpperInvariant()) { throw "Python archive SHA-256 is $Actual, expected $PythonSha256" }
 $PyDir = Join-Path $Stage "brain\python"
@@ -169,7 +175,7 @@ if ($LASTEXITCODE -ne 0) { throw "cannot create the build venv" }
 $Pip = Join-Path $BuildVenv "Scripts\python.exe"
 $Common = @("-I", "-m", "pip", "install", "--disable-pip-version-check", "--no-cache-dir", "--no-compile",
   "--no-warn-script-location", "--no-deps")
-$Locked = @("--require-hashes", "--only-binary", ":all:", "--index-url", "https://pypi.org/simple", "-r", $Lock)
+$Locked = @("--require-hashes", "--only-binary", ":all:", "--index-url", $IndexUrl, "-r", $Lock)
 & $Pip @Common @Locked
 if ($LASTEXITCODE -ne 0) { throw "pip could not install the locked wheels into the build venv" }
 # The venv holds the same locked set: every dependency's own requirements are met.
@@ -235,16 +241,18 @@ if ($LASTEXITCODE -ne 0) { throw "the bundled brain does not import" }
 if ($LASTEXITCODE -ne 0) { throw "pywin32 as pruned does not import" }
 # The launchers: freefall.cmd (the Start menu entry) starts the brain through
 # freefall-brain.cmd and asks for tasks; bin\freefall-brain.cmd runs that one
-# from PATH, which holds only bin\ (public #1105). cmd.exe runs them, so no
-# new program ships. Written with CRLF line ends: cmd can miss a `goto` label
-# in a file with LF only, whatever the checkout's line ends are.
+# from PATH, which holds only bin\ (public #1105). bin\freefall.cmd runs the
+# CLI from PATH for commands such as settings ui and history. cmd.exe runs
+# them, so no new program ships. Written with CRLF line ends: cmd can miss a
+# `goto` label in a file with LF only, whatever the checkout's line ends are.
 function Test-Ascii([string] $Text) { -not @($Text.ToCharArray() | Where-Object { [int] $_ -gt 127 }) }
-foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall-brain.cmd")) {
+foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall.cmd", "bin\freefall-brain.cmd")) {
   $Text = [IO.File]::ReadAllText((Join-Path $Here $Launcher))
   if (-not (Test-Ascii $Text)) { throw "$Launcher must be ASCII" }
   [IO.File]::WriteAllText((Join-Path $Stage $Launcher), ($Text -replace "`r?`n", "`r`n"), [Text.Encoding]::ASCII)
 }
 Copy-Item -LiteralPath (Join-Path $Root "LICENSE") -Destination (Join-Path $Stage "LICENSE.txt")
+Copy-Item -LiteralPath (Join-Path $Here "freefall.ico") -Destination (Join-Path $Stage "freefall.ico")
 # The installer's license page needs RTF: the LICENSE text, escaped, one
 # paragraph per line.
 $LicenseText = [IO.File]::ReadAllText((Join-Path $Root "LICENSE"))

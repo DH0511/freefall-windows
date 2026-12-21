@@ -4,7 +4,7 @@ import pytest
 
 from freefall.act.events import HeldState, plan_events, release_all
 from freefall.act.executor import Executor
-from freefall.act.interrupt import ESC_KEYCODE, UserInputMonitor
+from freefall.act.interrupt import EMERGENCY_HOTKEY_LABEL, ESC_KEYCODE, UserInputMonitor
 from freefall.act.keys import KEY_CODES, MODIFIER_FLAGS, parse_combo
 from freefall.act.mapping import Mapping
 from freefall.act.quartz import DryRunBackend
@@ -308,6 +308,28 @@ def test_executor_dry_run_records_and_honours_killswitch():
     asyncio.run(go())
 
 
+def test_executor_action_pause_waits_after_live_input_only(monkeypatch):
+    import freefall.act.executor as exmod
+
+    slept = []
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(exmod.asyncio, "sleep", fake_sleep)
+
+    async def go():
+        frame = Frame(b"", 1280, 831, 0.0, display=DisplayGeometry(1, 0, 0, 1512, 982))
+        live = Executor(DryRunBackend(), SessionClock(), live=True, action_pause_s=0.25)
+        r = await live.execute(parse_line("click 10 10"), frame)
+        assert r.error is None and r.injected
+        dry = Executor(DryRunBackend(), SessionClock(), live=False, action_pause_s=0.25)
+        assert (await dry.execute(parse_line("click 10 10"), frame)).error is None
+
+    asyncio.run(go())
+    assert slept[-1] == 0.25 and slept.count(0.25) == 1
+
+
 def test_input_monitor_logic():
     ks = KillSwitch()
     seen = []
@@ -325,3 +347,54 @@ def test_input_monitor_logic():
     assert not ks.stopped
     mon.handle("key_down", ESC_KEYCODE, tagged=False, now=3.2)
     assert ks.stopped and killed == [1]
+
+
+def test_tiny_mouse_jitter_does_not_take_over_but_a_real_move_does():
+    ks = KillSwitch()
+    seen = []
+    mon = UserInputMonitor(ks, on_user_input=lambda kind, keycode, at: seen.append((kind, keycode)))
+    mon.handle("mouse_move", None, tagged=False, now=1.0, x=100, y=100)
+    assert seen == [("mouse_move", None)] and mon.user_events == 1
+    # A 2 px wobble is noise: no takeover, no last-input timestamp update.
+    mon.handle("mouse_move", None, tagged=False, now=2.0, x=102, y=101)
+    assert len(seen) == 1 and mon.user_events == 1 and mon.jitter_ignored == 1
+    assert mon.last_user_input == 1.0
+    # Four pixels of real movement is a takeover again.
+    mon.handle("mouse_move", None, tagged=False, now=3.0, x=104, y=100)
+    assert len(seen) == 2 and mon.user_events == 2 and mon.jitter_ignored == 1
+    # Clicks and keys must never be filtered by the pointer filter.
+    mon.handle("mouse_down", None, tagged=False, now=4.0, x=104, y=100)
+    assert len(seen) == 3 and seen[-1] == ("mouse_down", None)
+
+
+def test_emergency_hotkey_stops_and_only_fires_once():
+    ks = KillSwitch()
+    killed = []
+    mon = UserInputMonitor(ks, on_kill=lambda: killed.append(1))
+    mon.handle_hotkey()
+    assert ks.stopped and ks.reason == f"emergency hotkey ({EMERGENCY_HOTKEY_LABEL})"
+    assert killed == [1]
+    mon.handle_hotkey()  # already stopped: no second notification
+    assert killed == [1]
+
+
+def test_hotkey_probe_releases_a_successful_registration(monkeypatch):
+    from freefall.act import interrupt_win as iw
+
+    calls = []
+
+    class FakeUser32:
+        def RegisterHotKey(self, hwnd, hotkey_id, modifiers, vk):
+            calls.append(("register", hwnd, hotkey_id, modifiers, vk))
+            return 1
+
+        def UnregisterHotKey(self, hwnd, hotkey_id):
+            calls.append(("unregister", hwnd, hotkey_id))
+            return 1
+
+    monkeypatch.setattr(iw, "_api", lambda: (FakeUser32(), None))
+    assert iw.probe_emergency_hotkey() == (True, "")
+    assert calls == [
+        ("register", None, iw.HOTKEY_ID, iw.MOD_CONTROL | iw.MOD_ALT | iw.MOD_SHIFT | iw.MOD_NOREPEAT, iw.HOTKEY_VK),
+        ("unregister", None, iw.HOTKEY_ID),
+    ]

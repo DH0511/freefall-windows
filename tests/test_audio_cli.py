@@ -139,6 +139,66 @@ def test_voice_pipeline_acts_before_utterance_ends(tmp_path):
     assert finals == ["search for jev in the browser please"]
 
 
+def test_voice_pipeline_reports_a_partial_intent_separately(tmp_path):
+    path = tmp_path / "speech.wav"
+    write_wav(path, silence(0.3) + tone(2.5) + silence(0.8), RATE)
+    intents, partials, finals = [], [], []
+    pipe = VoicePipeline(
+        FakeSTT("search for jev in the browser please"),
+        FakeDecider({"addressed_to_agent": 0.95, "intent_complete": 0.9}),
+        partial_every_s=0.3,
+        on_intent=intents.append,
+        on_partial_intent=partials.append,
+        on_final=finals.append,
+    )
+    events = asyncio.run(pipe.run(wav_chunks(path, realtime=True, chunk_ms=30)))
+    assert partials and intents == partials
+    assert finals == ["search for jev in the browser please"]
+    assert [e.kind for e in events].count("intent") == len(partials)
+
+
+def test_chinese_speech_can_start_acting_before_the_utterance_ends(tmp_path):
+    from freefall.audio.voice import spoken_word_count
+
+    assert spoken_word_count("帮我打开计算器") == 7
+    assert spoken_word_count("open 计算器 please") == 5
+    assert spoken_word_count("帮我打开计算器。") == 7
+    assert spoken_word_count("你好。") == 2
+    assert spoken_word_count("停一下。") == 3
+    path = tmp_path / "speech-zh.wav"
+    write_wav(path, silence(0.3) + tone(2.5) + silence(0.8), RATE)
+    intents, partials, finals = [], [], []
+    pipe = VoicePipeline(
+        FakeSTT("帮我打开计算器"),
+        FakeDecider({"addressed_to_agent": 0.95, "intent_complete": 0.9}),
+        partial_every_s=0.3,
+        on_intent=intents.append,
+        on_partial_intent=partials.append,
+        on_final=finals.append,
+    )
+    events = asyncio.run(pipe.run(wav_chunks(path, realtime=True, chunk_ms=30)))
+    intent = [e for e in events if e.kind == "intent"]
+    final = [e for e in events if e.kind == "final"]
+    assert intents and intents == partials and intent and final
+    assert intent[0].t < final[0].t
+    assert finals == ["帮我打开计算器"]
+
+
+def test_too_short_chinese_partial_waits_for_the_final(tmp_path):
+    path = tmp_path / "short-zh.wav"
+    write_wav(path, silence(0.3) + tone(2.0) + silence(0.8), RATE)
+    intents, events = [], []
+    pipe = VoicePipeline(
+        FakeSTT("你好"),
+        FakeDecider({"addressed_to_agent": 0.95, "intent_complete": 0.9}),
+        partial_every_s=0.3,
+        on_intent=intents.append,
+    )
+    events = asyncio.run(pipe.run(wav_chunks(path, realtime=True, chunk_ms=30)))
+    assert not [e for e in events if e.kind == "intent"]
+    assert intents == ["你好"] and [e.kind for e in events if e.kind == "final"] == ["final"]
+
+
 def test_voice_pipeline_ignores_background_talk(tmp_path):
     path = tmp_path / "talk.wav"
     write_wav(path, tone(0.8) + silence(0.8), RATE)
@@ -225,6 +285,75 @@ def test_voice_source_failure_is_reported_not_hung(monkeypatch):
 
     with pytest.raises(RuntimeError, match="live mic needs the voice extra"):
         asyncio.run(go())
+
+
+def test_live_voice_callbacks_steer_only_after_the_first_utterance(tmp_path, monkeypatch):
+    """The first request starts the task the old way; later partial and final
+    intents reach Brain.hear_voice.  A partial of the first utterance must not
+    be mistaken for a correction."""
+    import types
+
+    from freefall import audio, cli
+    from freefall.config import Config
+
+    calls = {}
+
+    class FakePipeline:
+        def __init__(self, *args, **kwargs):
+            calls.update(kwargs)
+
+        async def run(self, source):
+            async for _ in source:
+                pass
+            calls["on_partial_intent"]("open not")  # first utterance: ignored
+            calls["on_intent"]("open notepad")
+            calls["on_intent"]("open notepad")  # first intent only starts once
+            calls["on_final"]("open notepad")
+            calls["on_partial_intent"]("search the web")
+            calls["on_intent"]("search the web")  # later intent does not start a task
+            calls["on_final"]("search the web")
+            calls["on_final"]("停止")
+            await asyncio.sleep(60)
+
+    class FakeBrain:
+        task_from_partial = False
+
+        def __init__(self):
+            self.added = []
+            self.heard = []
+            self.interrupts = []
+            self.killswitch = types.SimpleNamespace(trigger=lambda reason: self.interrupts.append(("stop", reason)))
+
+        def add_utterance(self, text):
+            self.added.append(text)
+
+        def hear_voice(self, text, *, partial=False):
+            self.heard.append((text, partial))
+            return True
+
+        def interrupt(self, reason=""):
+            self.interrupts.append(("interrupt", reason))
+
+    path = tmp_path / "two requests.wav"
+    write_wav(path, tone(0.2), RATE)
+    monkeypatch.setattr(audio, "VoicePipeline", FakePipeline)
+    cfg = Config()
+    cfg.stt = "fake:x"
+    brain = FakeBrain()
+
+    async def go():
+        first = await cli._voice_start(
+            types.SimpleNamespace(voice_file=str(path)), cfg, FakeDecider(), brain, lambda _line: None
+        )
+        task = brain._voice_task
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return first
+
+    assert asyncio.run(go()) == "open notepad"
+    assert brain.added == ["open notepad"]
+    assert brain.heard == [("search the web", True), ("search the web", False)]
+    assert brain.interrupts == [("interrupt", "voice stop"), ("stop", "voice stop")]
 
 
 @pytest.mark.parametrize(

@@ -88,7 +88,9 @@ def keep_local(cfg: Config) -> list[str]:
     named (config file, FREEFALL_* variable or flag, `cfg.named`) keeps
     what they named. Changes `cfg`; returns what it changed, in plain words.
     """
-    if not is_local("provider", cfg.provider, cfg):
+    if not is_local("provider", cfg.provider, cfg) or (
+        cfg.escalation_provider.strip() and not is_local("provider", cfg.escalation_provider, cfg)
+    ):
         return []
     return keep_unnamed_local(
         cfg, f"your model {cfg.provider} runs on this computer", "Settings > Voice, or --stt parakeet:v3"
@@ -136,7 +138,10 @@ def configured(kind: str, cfg: Config) -> list[str]:
         return [cfg.decider, *cfg.allowed_deciders]
     if kind == "live provider":
         return [cfg.live_provider, *cfg.allowed_providers]
-    return [cfg.provider, *cfg.allowed_providers]
+    planned = [cfg.provider]
+    if cfg.escalation_provider.strip():
+        planned.append(cfg.escalation_provider)
+    return [*planned, *cfg.allowed_providers]
 
 
 def check(kind: str, spec: object, cfg: Config) -> str:

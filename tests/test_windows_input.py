@@ -368,3 +368,156 @@ def test_unicode_newlines_and_tabs_use_virtual_keys(monkeypatch):
     assert dispatched[7].ki.wVk == W.VK_NAMES["tab"] and dispatched[7].ki.dwFlags == W.KEYEVENTF_KEYUP
     assert dispatched[8].ki.wScan == ord("c") and dispatched[8].ki.dwFlags == W.KEYEVENTF_UNICODE
     assert [d.ki.wScan for d in dispatched[10:]] == [0xD83D, 0xD83D, 0xDE00, 0xDE00]
+
+
+def _clipboard_backend(monkeypatch):
+    from freefall.act import windows as W
+
+    sent: list = []
+    sleeps: list = []
+    b = W.WindowsBackend.__new__(W.WindowsBackend)
+    b._user32 = SimpleNamespace(MapVirtualKeyW=lambda vk, mode: 0x1C)
+    b._dispatch = lambda inputs: sent.extend(inputs)
+    monkeypatch.setattr(W.time, "sleep", lambda _s: sleeps.append(_s))
+    return W, b, sent, sleeps
+
+
+def test_long_unicode_uses_one_clipboard_paste_and_restores_old_text(monkeypatch):
+    from freefall.act.events import OSEvent
+    import freefall.act.windows as W
+
+    calls: list = []
+    W, b, sent, sleeps = _clipboard_backend(monkeypatch)
+    monkeypatch.setattr(W.windows_clipboard, "snapshot_text", lambda: (calls.append("snapshot") or True, "旧剪贴板"))
+    monkeypatch.setattr(W.windows_clipboard, "set_text", lambda text: calls.append(("set", text)))
+    monkeypatch.setattr(W.windows_clipboard, "restore_text", lambda text: calls.append(("restore", text)))
+    text = "第一段，第二段。\nHello, Windows clipboard! 😀 " * 2
+
+    b.post(OSEvent("unicode", text=text))
+
+    assert calls == ["snapshot", ("set", text), ("restore", "旧剪贴板")]
+    # One Ctrl+V chord, not one SendInput per character.
+    assert [i.ki.wVk for i in sent] == [0x11, 0x56, 0x56, 0x11]
+    assert [bool(i.ki.dwFlags & W.KEYEVENTF_KEYUP) for i in sent] == [False, False, True, True]
+    assert not any(i.ki.dwFlags & W.KEYEVENTF_UNICODE for i in sent)
+    assert sleeps == [0.02, 0.12]
+
+
+def test_clipboard_fast_path_falls_back_for_rich_clipboard_or_send_error(monkeypatch):
+    from freefall.act.events import OSEvent
+    import freefall.act.windows as W
+
+    W, b, sent, sleeps = _clipboard_backend(monkeypatch)
+    monkeypatch.setattr(W.windows_clipboard, "snapshot_text", lambda: (False, None))
+    monkeypatch.setattr(W.windows_clipboard, "set_text", lambda _text: pytest.fail("changed a rich clipboard"))
+    text = "x" * 50
+    b.post(OSEvent("unicode", text=text))
+    assert len(sent) == 100 and all(i.ki.dwFlags & W.KEYEVENTF_UNICODE for i in sent)
+
+    sent.clear()
+    restored = []
+    monkeypatch.setattr(W.windows_clipboard, "snapshot_text", lambda: (True, "old"))
+    monkeypatch.setattr(W.windows_clipboard, "set_text", lambda _text: None)
+    monkeypatch.setattr(W.windows_clipboard, "restore_text", restored.append)
+
+    def fail(inputs):
+        raise OSError("SendInput refused")
+
+    b._dispatch = fail
+    with pytest.raises(OSError):
+        b.post(OSEvent("unicode", text=text))
+    assert restored == ["old"]
+
+
+def test_short_unicode_and_clipboard_disabled_never_touch_the_clipboard(monkeypatch):
+    from freefall.act.events import OSEvent
+    import freefall.act.windows as W
+
+    W, b, sent, sleeps = _clipboard_backend(monkeypatch)
+    monkeypatch.setattr(
+        W.windows_clipboard, "snapshot_text", lambda: pytest.fail("short text used the clipboard")
+    )
+    b.post(OSEvent("unicode", text="short 😀"))
+    assert sent and all(i.ki.dwFlags & W.KEYEVENTF_UNICODE for i in sent)
+    sent.clear()
+    b.clipboard_type = False
+    b.post(OSEvent("unicode", text="x" * 50))
+    assert len(sent) == 100
+
+
+@windows_only
+def test_backend_factory_passes_clipboard_options():
+    from freefall.act.backend import make_input_backend
+
+    b = make_input_backend(True, clipboard_type=False, clipboard_type_threshold=80)
+    assert b.clipboard_type is False
+    assert b.clipboard_type_threshold == 80
+
+
+def test_clipboard_snapshot_preserves_html_companion_format_and_rejects_images(monkeypatch):
+    import ctypes
+    from freefall.act import windows_clipboard as wc
+
+    text_bytes = "Hello 富文本\0".encode("utf-16-le")
+    html_bytes = b"Version:0.9\r\n<html><body>Hello</body></html>"
+    text_buf = ctypes.create_string_buffer(text_bytes, len(text_bytes))
+    html_buf = ctypes.create_string_buffer(html_bytes, len(html_bytes))
+    fmt_html = 0xC123
+    formats = [wc.CF_UNICODETEXT, fmt_html]
+    written = []
+
+    def enum_fmt(prev):
+        if prev == 0:
+            return formats[0]
+        idx = formats.index(prev)
+        return formats[idx + 1] if idx + 1 < len(formats) else 0
+
+    def fmt_name(fmt, buf, _n):
+        name = "HTML Format" if fmt == fmt_html else "PNG"
+        buf.value = name
+        return len(name)
+
+    ptrs = {1: ctypes.addressof(text_buf), 2: ctypes.addressof(html_buf)}
+    sizes = {1: len(text_bytes), 2: len(html_bytes)}
+    alloc_store = {}
+    next_h = [10]
+
+    def alloc(_flags, size):
+        h = next_h[0]
+        next_h[0] += 1
+        b = ctypes.create_string_buffer(size)
+        alloc_store[h] = b
+        return h
+
+    fake_u = SimpleNamespace(
+        OpenClipboard=lambda _h: True,
+        CloseClipboard=lambda: True,
+        EmptyClipboard=lambda: (written.clear() or True),
+        EnumClipboardFormats=enum_fmt,
+        GetClipboardFormatNameW=fmt_name,
+        GetClipboardData=lambda f: 1 if f == wc.CF_UNICODETEXT else (2 if f == fmt_html else 0),
+        SetClipboardData=lambda f, h: (written.append((f, bytes(alloc_store[h].raw))) or h),
+    )
+    fake_k = SimpleNamespace(
+        GlobalSize=lambda h: sizes.get(h, 0),
+        GlobalLock=lambda h: ptrs[h] if h in ptrs else ctypes.addressof(alloc_store[h]),
+        GlobalUnlock=lambda _h: True,
+        GlobalAlloc=alloc,
+        GlobalFree=lambda _h: 0,
+    )
+    monkeypatch.setattr(wc, "_api", lambda: (fake_u, fake_k))
+
+    ok, snap = wc.snapshot_text()
+    assert ok is True and isinstance(snap, dict)
+    assert snap["text"] == "Hello 富文本"
+    assert snap["extra"] == [(fmt_html, html_bytes)]
+
+    wc.restore_text(snap)
+    assert (wc.CF_UNICODETEXT, text_bytes) in written
+    assert (fmt_html, html_bytes) in written
+
+    # Image format (CF_DIB = 8 or custom "PNG") is rejected without touching data.
+    formats[:] = [wc.CF_UNICODETEXT, 8]
+    assert wc.snapshot_text() == (False, None)
+    formats[:] = [wc.CF_UNICODETEXT, 0xC124]
+    assert wc.snapshot_text() == (False, None)

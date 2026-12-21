@@ -60,7 +60,7 @@ def test_capture_loss(monkeypatch, tmp_path, capsys, when):
 
     provider.stream = stream
     monkeypatch.setattr(providers, "get_provider", lambda *_: provider)
-    monkeypatch.setattr(backend, "make_input_backend", lambda live: recorder)
+    monkeypatch.setattr(backend, "make_input_backend", lambda live, **kwargs: recorder)
     monkeypatch.setattr(displays, "pick_display", lambda _: display)
     monkeypatch.setattr(displays, "cursor_position", lambda: (0, 0))
     monkeypatch.setattr(backends, "make_backend", lambda *_: SimpleNamespace(name="fake", grab=grab))

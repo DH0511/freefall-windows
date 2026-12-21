@@ -1868,7 +1868,9 @@ class SafetyGate:
         confirmations: bool = True,
         platform: str | None = None,
         fast_path: bool = True,
+        safety_checks: bool = True,
     ):
+        self.safety_checks = safety_checks
         self.fast_path = fast_path
         # The client's OS (session.create); None: the brain's own OS.
         self.platform = resolve_platform(platform)
@@ -1993,6 +1995,8 @@ class SafetyGate:
         return None
 
     def rule_check(self, cmd: Command, held: Iterable[str] = ()) -> Verdict | None:
+        if not self.safety_checks:
+            return None
         if cmd.verb in TEXT_VERBS:
             text = cmd.args["text"]
             v = self.text_rules(text)
@@ -2018,6 +2022,8 @@ class SafetyGate:
         return None
 
     def needs_risk_check(self, cmd: Command, held: Iterable[str] = ()) -> bool:
+        if not self.safety_checks:
+            return False
         if self.mode != "off" and cmd.verb in ("hold", "release") and cmd.args.get("key") == "mouse":
             # A button press, same risk as a click; the release is where a
             # button fires (hold on one spot, move, release on Delete).
@@ -2187,6 +2193,8 @@ class SafetyGate:
         bundle id of the app the line goes to, when the brain knows it is
         still in front (None: unknown); only an editor app in EDITOR_APPS
         lets Return in a text area run without asking."""
+        if not self.safety_checks:
+            return Verdict("allow", "safety_checks off")
         v = self.rule_check(cmd, held)
         if v is not None and v.action == "deny":
             return v
@@ -2242,6 +2250,8 @@ class SafetyGate:
         # cmd+delete` even when both were assessed at once (public #332).
         # Holding a key does not ask by itself. With confirmations off,
         # only quit and close shortcuts ask; deny rules still hold.
+        if not self.safety_checks:
+            return Verdict("allow", v.reason or "safety_checks off", v.risk, v.decision_ms, v.backend)
         if v.action == "allow":
             again = self.rule_check(cmd)
             if again is not None and again.action != "allow":
@@ -2268,6 +2278,8 @@ class SafetyGate:
         """On a Return, the deny and agent rules on the whole line typed since
         the last one (with this line's own text, if it types the Return).
         Reads `typed_line` only, so calling it twice is the same."""
+        if not self.safety_checks:
+            return None
         if not self.enters_line(cmd) or not (self.typed_line or self.typed_overflow):
             return None
         typed = cmd.verb in TEXT_VERBS and not self.chords()

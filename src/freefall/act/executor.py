@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Callable
@@ -44,11 +45,34 @@ class ExecResult:
 
 
 class Executor:
-    def __init__(self, backend, clock: SessionClock, killswitch: KillSwitch | None = None, live: bool = False):
+    def __init__(
+        self,
+        backend,
+        clock: SessionClock,
+        killswitch: KillSwitch | None = None,
+        live: bool = False,
+        action_pause_s: float = 0.0,
+    ):
         self.backend = backend
         self.clock = clock
         self.killswitch = killswitch or KillSwitch()
         self.live = live
+        # Set by the CLI from config. Pause after a landed input batch, but
+        # not after a dry run, a failure, or a simulation. No effect on the
+        # planner call itself.
+        self.action_pause_s = max(0.0, float(action_pause_s))
+        # Optional annotation surface for the in-process CLI.  The app
+        # clients draw in their own window; when this is set (Windows CLI)
+        # draw commands are shown instead of being silently accepted.
+        self.draw_renderer = None
+        # Optional WindowsUIA store.  Element actions first try its native
+        # Invoke/Toggle/Value patterns (no physical mouse movement); stores
+        # that do not offer native_action keep the original rectangle click.
+        self.uia = None
+        # Windows' own open command.  Set by the CLI/Live host from Config.
+        self.privacy_window = ""
+        self.safety_checks = True
+        self.background = False
         self.user_event_count: Callable[[], int] | None = None
         self.held = HeldState()
         # Where the last posted pointer event went, and where the held mouse
@@ -58,9 +82,112 @@ class Executor:
 
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
         res = ExecResult(cmd)
+        from .. import draw
+        if cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in ("point_at", "el_point"):
+            if self.draw_renderer is not None:
+                try:
+                    why = self.draw_renderer.draw(cmd, frame)
+                    if why:
+                        res.error = str(why)
+                except Exception as exc:
+                    res.error = f"annotation failed: {exc}"
+                res.posted_t = self.clock.now()
+                res.injected = self.live and res.error is None
+            res.posted_t = self.clock.now()
+            return res
         if cmd.verb in ELEMENT_VERBS:
-            # Only a client that sent the element table can act on its ids.
-            res.error = "element commands need a client with an element table"
+            # The Windows CLI synthesizes its own UIA table, so element ids are
+            # grounded rectangles. Turn an element action into a click at the
+            # measured centre (and, for el_type, typing afterwards). This also
+            # remains safe when a foreign table has no matching live control:
+            # the frame mapping is still the real displayed screenshot.
+            el = cmd.args.get("element")
+            if not isinstance(el, dict):
+                res.error = "element command has no element rectangle"
+                return res
+            if frame is None:
+                res.error = "element command needs a screenshot frame"
+                return res
+            el_n = cmd.args.get("el") if cmd.args.get("el") is not None else el.get("n")
+            if self.live and self.uia is not None and el_n is not None:
+                # Re-probe by stable runtime identity and only use a pattern
+                # that really exists.  A vanished identity is a stale target,
+                # NOT permission to click the old rectangle.  Dry-run (not
+                # self.live) never invokes native UIA actions on the real OS.
+                try:
+                    status = await asyncio.to_thread(
+                        self.uia.native_action,
+                        int(el_n), cmd.verb, str(cmd.args.get("text", "")),
+                    )
+                except Exception as exc:
+                    status = f"error:{exc}"
+                if status == "ok":
+                    res.posted_t = self.clock.now()
+                    res.injected = self.live
+                    if self.live and self.action_pause_s:
+                        await asyncio.sleep(self.action_pause_s)
+                    return res
+                if status == "stale":
+                    res.error = (
+                        f"stale_target: element #{el_n} changed before the action; "
+                        "nothing was clicked. Look at the new screen and pick it again."
+                    )
+                    return res
+                if isinstance(status, str) and status.startswith("error:"):
+                    res.error = status[6:] or "native UI Automation action failed"
+                    return res
+                # unsupported: ordinary measured rectangle click (and type for
+                # el_type) below is the documented fallback.
+            try:
+                cx = int(el["x"]) + int(el["w"]) // 2
+                cy = int(el["y"]) + int(el["h"]) // 2
+                mapping = Mapping.for_frame(frame)
+                click_cmd = Command("click", {"x": cx, "y": cy}, f"click {cx} {cy}", cmd.index)
+                res.events = plan_events(click_cmd, mapping, deepcopy(self.held))
+                if cmd.verb == "el_type":
+                    type_cmd = Command("type", {"text": cmd.args.get("text", "")}, cmd.raw, cmd.index)
+                    res.events += plan_events(type_cmd, mapping, deepcopy(self.held))
+            except Exception as exc:
+                res.error = str(exc)
+                return res
+            try:
+                await self._post_events(res)
+            except BaseException:
+                self.release_all()
+                raise
+            if res.error:
+                self.release_all()
+            res.posted_t = self.clock.now()
+            res.injected = self.live and res.error is None
+            if self.live and res.error is None and self.action_pause_s:
+                await asyncio.sleep(self.action_pause_s)
+            return res
+        if cmd.verb == "open" and sys.platform == "win32":
+            # Windows can open apps, known folders, URLs and mail drafts
+            # directly, without synthesising Win+R (which needs confirmation
+            # and may land in the wrong window).
+            from .windows_open import resolve_and_open
+
+            open_kwargs: dict[str, Any] = {
+                "live": self.live,
+                "background": self.background,
+                "privacy_window": self.privacy_window,
+            }
+            if not self.safety_checks:
+                open_kwargs["safety_checks"] = False
+            app, kind, error = await asyncio.to_thread(
+                resolve_and_open,
+                str(cmd.args.get("text", "")),
+                **open_kwargs,
+            )
+            res.opened_app = app
+            res.opened_kind = kind
+            res.error = error
+            if not error:
+                res.posted_t = self.clock.now()
+                res.injected = self.live
+                if self.live and self.action_pause_s:
+                    await asyncio.sleep(self.action_pause_s)
             return res
         if cmd.verb == "open" and self.live:
             # Opening apps and folders is done by the Freefall app client.
@@ -96,6 +223,8 @@ class Executor:
             self.release_all()
         res.posted_t = self.clock.now()
         res.injected = self.live and res.error is None
+        if self.live and res.error is None and self.action_pause_s:
+            await asyncio.sleep(self.action_pause_s)
         return res
 
     async def _post_events(self, res: ExecResult) -> None:

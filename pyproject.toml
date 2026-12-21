@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "freefall"
-version = "0.3.0"
+version = "0.3.1"
 description = "Open-source, model-agnostic voice-and-screen computer-use agent for macOS, with an experimental Windows CLI"
 readme = "README.md"
 license = { text = "MIT" }
@@ -26,6 +26,9 @@ dependencies = [
   # mcp's Windows-only dependency; pinned so the MSI's hash lock
   # (scripts/brain-lock-windows.txt) holds every wheel it installs.
   "pywin32==312; sys_platform == 'win32'",
+  # In-process UI Automation via UIAutomationCore COM.  The old PowerShell
+  # probe cold-started a new process and compiled C# on every planner turn.
+  "comtypes==1.5.0; sys_platform == 'win32'",
   "annotated-types==0.8.0",
   "attrs==26.1.0",
   "cffi==2.1.1",
@@ -77,6 +80,20 @@ dependencies = [
 [project.optional-dependencies]
 # Live microphone input. Not needed for --voice-file.
 voice = ["sounddevice==0.5.6"]
+# Qwen-Omni-Realtime WebRTC media transport (continuous screen video + audio).
+# Kept as an extra so macOS builds and installs that do not use WebRTC stay small.
+webrtc = [
+  "aiortc==1.17.2",
+  "aioice==0.15.1",
+  "av==19.1.0",
+  "dnspython==2.9.2",
+  "google-crc32c==1.9.1",
+  "ifaddr==0.2.0",
+  "numpy==2.5.5",
+  "pyee==16.1.0",
+  "pylibsrtp==1.1.0",
+  "pyopenssl==26.5.1",
+]
 # On-device speech-to-text (audio/local_speech.py), about 121 MB. Not in the
 # default dependencies: Freefall.dmg's brain ships with these pins (hashed in
 # scripts/brain-lock.txt) and install.sh adds them on Python 3.12 or 3.13.

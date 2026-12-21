@@ -49,9 +49,17 @@ def test_a_start_menu_entry_runs_the_launcher():
     menu = [d for d in pkg.findall(f"{W}StandardDirectory") if d.get("Id") == "ProgramMenuFolder"]
     assert len(menu) == 1
     (comp,) = menu[0].findall(f"{W}Component")
-    (link,) = comp.findall(f"{W}Shortcut")
-    assert link.get("Name") == "Freefall" and link.get("Target") == "[INSTALLFOLDER]freefall.cmd"
+    links = {link.get("Name"): link for link in comp.findall(f"{W}Shortcut")}
+    assert set(links) == {"Freefall", "Freefall 桌面"}
+    link = links["Freefall"]
+    assert link.get("Target") == "[INSTALLFOLDER]freefall.cmd"
     assert link.get("WorkingDirectory") == "INSTALLFOLDER"
+    assert link.get("Icon") == "FreefallIcon"
+    desktop = links["Freefall 桌面"]
+    assert desktop.get("Target") == r"[INSTALLFOLDER]brain\python\pythonw.exe"
+    assert desktop.get("Arguments") == "-I -B -m freefall.cli app"
+    assert desktop.get("WorkingDirectory") == "INSTALLFOLDER"
+    assert desktop.get("Icon") == "FreefallIcon"
     key = comp.find(f"{W}RegistryValue")
     assert key.get("KeyPath") == "yes" and key.get("Root") == "HKCU"  # ICE43
     feature = pkg.find(f"{W}Feature")
@@ -144,7 +152,7 @@ def test_freefall_wxs_defines_nothing_wixui_minimal_defines():
     # SetProperty is a custom action named Set<Id>; the property it sets is not defined.
     clashes = {kind: ours[kind] & WIXUI_MINIMAL_502[kind] for kind in ours}
     assert not any(clashes.values()), clashes
-    assert ours["Property"] == {"ARPURLINFOABOUT", "ARPHELPLINK"}, "the check sees our properties"
+    assert ours["Property"] == {"ARPURLINFOABOUT", "ARPHELPLINK", "ARPPRODUCTICON"}, "the check sees our properties"
 
 
 def test_the_build_pins_the_ui_extension_and_passes_the_license():
@@ -156,9 +164,10 @@ def test_the_build_pins_the_ui_extension_and_passes_the_license():
 
 def test_no_new_program_ships_for_the_start_menu():
     # The only program the build copies in is the client; cmd.exe runs the launchers.
-    copied = re.findall(r"Copy-Item -LiteralPath \(Join-Path [^)]*\"([^\"]+\.exe)\"\)", SCRIPT)
-    assert copied == ["clients\\target\\release\\freefall-windows.exe"]
-    assert 'foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\\freefall-brain.cmd"))' in SCRIPT
+    copied = re.findall(r"Copy-Item -LiteralPath \(Join-Path \$CargoTarget \"([^\"]+\.exe)\"\)", SCRIPT)
+    assert copied == ["release\\freefall-windows.exe"]
+    assert '$CargoTarget = if ($env:CARGO_TARGET_DIR)' in SCRIPT
+    assert 'foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\\freefall.cmd", "bin\\freefall-brain.cmd"))' in SCRIPT
     assert '($Text -replace "`r?`n", "`r`n")' in SCRIPT, "launchers are written with CRLF"
 
 
@@ -198,7 +207,17 @@ def test_freefall_brain_cmd_works_by_name_from_path():
         assert needle in CHECK, needle
 
 
-def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
+def test_freefall_cli_cmd_on_path_runs_the_bundled_cli():
+    cli = (PKG / "bin" / "freefall.cmd").read_text(encoding="utf-8")
+    assert cli.isascii()
+    code = [ln.strip() for ln in cli.splitlines() if ln.strip() and not ln.strip().lower().startswith("rem")]
+    assert code == [
+        "@echo off",
+        '"%~dp0..\\brain\\python\\python.exe" -I -B -m freefall.cli %*',
+    ]
+
+
+def test_the_launcher_starts_the_brain_once_and_offers_real_action_modes():
     assert START.isascii()
     lines = [ln.strip() for ln in START.splitlines() if not ln.strip().lower().startswith(("rem", "echo"))]
     body = "\n".join(lines)
@@ -210,17 +229,74 @@ def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
     assert '"%CLIENT%" --fake >nul 2>&1\nset "CODE=%errorlevel%"\nif "%CODE%"=="0" goto ready' in body
     assert 'if not "%CODE%"=="1" goto client_failed' in body
     assert "if not errorlevel 1 goto ready" not in body, "a negative code is not ready"
-    assert '"%CLIENT%" --fake >nul 2>&1 && goto ready' in body
+    assert '"%CLIENT%" --fake >nul 2>&1 && goto brain_started' in body
     probes = re.findall(r'"%CLIENT%"[^\n]*>nul', body)
     assert len(probes) == 2 and all("--fake" in p for p in probes), probes
-    # Says plainly, before anything, that the Windows preview does not act yet.
-    notice = START.index("It does not click or type yet.")
-    assert notice < START.index('"%CLIENT%"') and "plans each task and shows what it would do" in START
+    # This local self-build says plainly that it can act for real, and it asks
+    # before each task how it may act. Dry-run is no longer the only option.
+    notice = START.index("local self-build with real Windows actions")
+    assert notice < START.index('"%CLIENT%"') and "It does not click or type yet" not in START
     assert 'start "Freefall brain" /min "%HERE%freefall-brain.cmd" --only-named-hosted' in body
-    # A typed task stays text: delayed expansion, quotes dropped, one argument.
-    assert "setlocal EnableDelayedExpansion" in body and 'set "TASK=!TASK:"=!"' in body
-    assert '"!CLIENT!" --text "!TASK!"' in body
-    assert "--mode" not in body, "the Start menu entry runs in the client's default mode, dry-run"
+    # A typed task stays text: delayed expansion is not used for the prompts,
+    # so a literal ! (ever-present in Chinese IME input) is not eaten. Quotes
+    # are dropped so the value stays one argument.
+    assert "setlocal EnableDelayedExpansion" not in body
+    assert 'set "TASK=%TASK:"=%"' in body
+    assert '"%CLIENT%" --mode %MODE% --seconds %SECONDS% --text "%TASK%"' in body
+    assert 'set /p "CHOICE=Mode 1-9 [Enter = 7 accessible Desktop]: "' in body
+    assert 'if not defined CHOICE set "CHOICE=7"' in body
+    for choice, mode in (("1", "drive"), ("5", "dry-run")):
+        assert f'if "%CHOICE%"=="{choice}" set "MODE={mode}"' in body
+    assert 'if "%CHOICE%"=="2" (\nset "MODE=drive"\nset "APP=1"\n)' in body
+    assert 'if "%CHOICE%"=="3" (\nset "MODE=background"\nset "APP=1"\n)' in body
+    assert 'if "%CHOICE%"=="6" goto voice_mode' in body
+    assert 'if "%CHOICE%"=="4" goto guide_mode' in body
+    assert ':guide_mode' in body and ':guide_missing' in body
+    assert 'set "GUIDE_PY=%HERE%brain\\python\\python.exe"' in body
+    assert '-m freefall.cli run --guide --tray --max-turns 8 --runs-dir "%USERPROFILE%\\.freefall\\runs" --text "%TASK%"' in body
+    assert 'set "VOICE_PY=%HERE%brain\\python\\python.exe"' in body
+    assert '"%VOICE_PY%" -I -B -m freefall.cli run --voice --live --yes-live --tray --max-turns 12' in body
+    assert 'echo Voice session:' in START
+    assert 'It listens again after each task. Close this window to leave the session.' in START
+    voice = body.split(':voice_mode', 1)[1]
+    assert 'goto voice_mode' in voice
+    assert 'if "%CHOICE%"=="7" goto access_mode' in body
+    assert 'if "%CHOICE%"=="8" goto research_mode' in body
+    assert 'if "%CHOICE%"=="9" goto live_mode' in body
+    assert '9 - Live voice conversation' in START
+    assert '8 - Research: search the web with Chrome and print a cited summary - no desktop actions' in START
+    assert ':research_mode' in body and ':research_missing' in body
+    research = body.split(':research_mode', 1)[1].split(':research_missing', 1)[0]
+    assert 'goto research_ask' in research
+    assert 'set "RESEARCH_PY=%HERE%brain\\python\\python.exe"' in body
+    assert '-m freefall.cli browse "%TASK%"' in research
+    assert 'echo Browser research:' in START
+    assert 'Desktop with accessibility' in START
+    accessible = body.split(':access_mode', 1)[1]
+    assert 'goto access_mode' in accessible
+    assert 'set "ACCESS_PY=%HERE%brain\\python\\python.exe"' in body
+    assert '-m freefall.cli run --live --tray --max-turns 12 --runs-dir "%USERPROFILE%\\.freefall\\runs" --text "%TASK%"' in accessible
+    assert 'echo Please type 1, 2, 3, 4, 5, 6, 7, 8 or 9.' in START
+    assert ':live_mode' in body and ':live_missing' in body
+    live = body.split(':live_mode', 1)[1].split(':front_app', 1)[0]
+    assert 'set "LIVE_PY=%HERE%brain\\python\\python.exe"' in body
+    assert '-m freefall.cli live --tray' in live
+    assert 'goto live_mode' in live
+    assert 'if not defined APP goto task_setup' in body
+    assert 'set /p "SECONDS=Time limit in seconds [Enter = 180]: "' in body
+    assert 'if not defined SECONDS set "SECONDS=180"' in body
+    assert 'call :front_app' in body
+    assert "Get-Process -Name '%APP%'" in body and "'!APP!'" not in body
+    assert "Where-Object { $_.MainWindowHandle -ne 0 }" in body
+    assert "WScript.Shell" in body and "AppActivate($p.Id)" in body
+    assert 'if defined APP goto run_private' in body
+    assert '"%CLIENT%" --mode %MODE% --seconds %SECONDS% --text "%TASK%"' in body
+    assert '"%CLIENT%" --mode %MODE% --private "%APP%" --seconds %SECONDS% --text "%TASK%"' in body
+    # The brain is not started until a mode that uses the Rust client is chosen.
+    assert 'goto choose_mode\n\n:ensure_brain' in body
+    assert 'if "%CODE%"=="1" goto ensure_brain' in body
+    assert 'if defined BRAIN_STARTED goto after_ready_chosen' in body
+    assert "Close this window and start Freefall again to change mode." in START
 
 
 _FAKE_CLIENT = r"""@echo off
@@ -254,7 +330,7 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
     script = script.replace(token_call, "echo 0000000000000000000000000000000000000000000000000000000000000000")
     assert script.count('call "%CLIENT%" --fake') == 2 and "TASK-PROMPT" in script and 'start "' not in script
 
-    def run(codes, default=0, *, client=True, brain=True, python=True, env=None):
+    def run(codes, default=0, *, client=True, brain=True, python=True, env=None, stdin_text=""):
         here = tmp_path / f"case {len(list(tmp_path.iterdir()))}" / "Free fall (x86) & co"
         (here / "bin").mkdir(parents=True)
         (here / "freefall.cmd").write_text(script, encoding="ascii")
@@ -273,7 +349,7 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
         # stdin from nul: timeout and pause return at once.
         done = subprocess.run(
             ["cmd.exe", "/d", "/c", "call", str(here / "freefall.cmd")],
-            stdin=subprocess.DEVNULL,
+            input=stdin_text,
             capture_output=True,
             text=True,
             timeout=120,
@@ -302,17 +378,18 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
     # An ERRORLEVEL variable in the environment must not stand in for the code.
     stopped(run([2], env={"ERRORLEVEL": "0"}), "code 2:", client)
     # A token left in the environment is cleared: only the fresh one reaches the brain.
-    code, _, _, started = run([1, 0], env={"FREEFALL_OWNER_TOKEN": "stale" * 8})
+    code, _, _, started = run([1, 0], env={"FREEFALL_OWNER_TOKEN": "stale" * 8}, stdin_text="1\n60\n")
     assert code == 0 and started
-    stopped(run([1], brain=False), "Free fall (x86) & co\\freefall-brain.cmd")
-    stopped(run([1], python=False), "Free fall (x86) & co\\brain\\python\\python.exe")
-    # Unchanged: a brain that answers is reused without its files; one that
-    # starts is waited for, through a crash on a retry; 61 probes then stop.
-    code, out, probes, started = run([0], brain=False, python=False)
+    stopped(run([1], brain=False, stdin_text="1\n60\n"), "Free fall (x86) & co\\freefall-brain.cmd")
+    stopped(run([1], python=False, stdin_text="1\n60\n"), "Free fall (x86) & co\\brain\\python\\python.exe")
+    # The default accessible mode needs the bundled Python; an old menu choice
+    # still reuses a brain that answers without its files. A brain that starts
+    # is waited for, through a crash on a retry; 61 probes then stop.
+    code, out, probes, started = run([0], brain=False, python=False, stdin_text="1\n")
     assert code == 0 and "Freefall is ready" in out and "TASK-PROMPT" in out and probes == 1 and not started
-    code, out, probes, started = run([1, -1073741819])
+    code, out, probes, started = run([1, -1073741819], stdin_text="1\n60\n")
     assert code == 0 and "Freefall is ready" in out and probes == 3 and started
-    code, out, probes, started = run([], default=1)
+    code, out, probes, started = run([], default=1, stdin_text="1\n60\n")
     assert code == 1 and "within a minute" in out and "Freefall is ready" not in out and probes == 61 and started
 
 
@@ -323,6 +400,8 @@ def test_ci_and_release_install_check_and_remove_the_msi():
     for needle in (
         'DisplayName -ceq "Freefall"',
         "Start Menu\\Programs\\Freefall.lnk",
+        "Start Menu\\Programs\\Freefall 桌面.lnk",
+        "$DesktopLink.Arguments",
         'Join-Path $InstallDir "freefall.cmd"',
         "/qn",
         "/l*v",

@@ -97,12 +97,37 @@ class TaskStore:
         self.log("task_activate", "", task_id)
         return self.get(task_id)
 
+    def retitle(self, task_id: int, title: str) -> Task | None:
+        """Keep a live task's label in step with a spoken correction."""
+        if self.get(task_id) is None:
+            return None
+        self.db.execute("UPDATE tasks SET title=?, updated=? WHERE id=?", (title, time.time(), task_id))
+        self.db.commit()
+        self.log("task_retitle", title, task_id)
+        return self.get(task_id)
+
     def done(self, task_id: int) -> Task | None:
         if self.get(task_id) is None:
             return None
         self.db.execute("UPDATE tasks SET status='done', updated=? WHERE id=?", (time.time(), task_id))
         self.db.commit()
         self.log("task_done", "", task_id)
+        return self.get(task_id)
+
+    def abandon(self, task_id: int) -> Task | None:
+        """Close an unfinished task without pretending it succeeded.
+
+        The schema has no separate cancelled state. A CLI process owns the
+        request it added; leaving it queued would make every later run carry
+        old failed attempts in the planner context (and invite stale actions).
+        History records why it left the queue, unlike `done` which means the
+        task's own success condition was reached.
+        """
+        if self.get(task_id) is None:
+            return None
+        self.db.execute("UPDATE tasks SET status='done', updated=? WHERE id=?", (time.time(), task_id))
+        self.db.commit()
+        self.log("task_abandoned", "", task_id)
         return self.get(task_id)
 
     def get(self, task_id: int) -> Task | None:

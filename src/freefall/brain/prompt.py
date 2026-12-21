@@ -135,6 +135,12 @@ OPEN_COMMAND_LINE = (
     'open "Name"               (open an app or folder, or switch to an app: open "Safari")\n'
     "copy X Y W H              (copy that part of the screenshot to the clipboard as a picture; paste it with press cmd+v)\n"
 )
+_WINDOWS_START_LINE = """- Press win to open Start, ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps."""
+_WINDOWS_OPEN_LINES = """- To open an app, folder or website, write open "Name" or open "https://example.com" (e.g. open "Calculator", open "记事本", open "Downloads"). Prefer open "..." over pressing win or win+r; use ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps."""
+WINDOWS_OPEN_COMMAND_LINE = (
+    'open "https://example.com" or open "mailto:user@example.com" (open a link or mail draft directly)\n'
+    'open "Name"               (open an app or standard folder directly: open "Calculator", open "记事本", open "Downloads")\n'
+)
 
 # Background mode acts inside one app at a time without the user's focus or
 # pointer. Said every turn, because a model's habit is Spotlight first.
@@ -243,6 +249,18 @@ def _language_hint(language: str) -> str:
     return LANGUAGE_PROMPT.format(name=language_name(language))
 
 
+def custom_instructions_note(text: str) -> str:
+    """A stable, user-authored section appended to both planner and Live prompts."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    return (
+        "\n\nThe user's standing instructions for tasks. Apply them when they fit the current "
+        "task; the task and the safety rules still take precedence:\n"
+        f"{text}\n"
+    )
+
+
 def _guide_prompt(platform: str, draw: bool = True) -> str:
     prompt = GUIDE_PROMPT if draw else GUIDE_PROMPT_V1
     if platform == "macos":
@@ -259,8 +277,10 @@ def system_prompt(
     platform: str | None = None,
     language: str = "",
     app_client: bool = False,
+    local_open: bool = False,
     draw: bool = True,
     draw_visible: bool = False,
+    custom_instructions: str = "",
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
@@ -286,6 +306,10 @@ def system_prompt(
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
         )
+    elif local_open and not guide and platform == "windows":
+        prompt = prompt.replace(_WINDOWS_START_LINE, _WINDOWS_OPEN_LINES).replace(
+            "wait MS ", WINDOWS_OPEN_COMMAND_LINE + "wait MS ", 1
+        )
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")
     if space == "norm1000":
@@ -295,9 +319,9 @@ def system_prompt(
     seen = DRAW_VISIBLE_NOTE if draw and draw_visible else ""
     if guide:
         el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
-        return prompt + el + seen + _language_hint(language)
+        return prompt + el + seen + _language_hint(language) + custom_instructions_note(custom_instructions)
     el = (ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
-    return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
+    return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language) + custom_instructions_note(custom_instructions)
 
 
 def build_context(

@@ -451,6 +451,25 @@ def test_local_executor_refuses_element_commands():
     asyncio.run(run())
 
 
+def test_local_executor_clicks_the_centre_of_a_known_element():
+    from freefall.act.executor import Executor
+    from freefall.act.quartz import DryRunBackend
+    from freefall.clock import SessionClock
+
+    async def run():
+        f = Frame(jpeg=b"", width=W, height=H, t=0.0)
+        cmd = parse_line("press #1", elements=table(FIELD))
+        backend = DryRunBackend()
+        res = await Executor(backend, SessionClock()).execute(cmd, f)
+        assert res.error is None and res.events
+        # #1 is @x=44,y=18 in the frame; a press is a real click there.
+        assert [e.kind for e in res.events if e.kind in ("mouse_down", "mouse_up")] == ["mouse_down", "mouse_up"]
+        assert [e.kind for e in backend.posted if e.kind in ("mouse_down", "mouse_up")] == ["mouse_down", "mouse_up"]
+        assert any(e.x is not None and 43 <= e.x <= 45 and 17 <= e.y <= 19 for e in res.events)
+
+    asyncio.run(run())
+
+
 def test_session_table_json_roundtrip():
     # What the Swift client sends (AXElementInfo with n and enabled) parses.
     raw = json.loads(json.dumps(payload(dict(FIELD, enabled=True, value="Je"), SEARCH)))

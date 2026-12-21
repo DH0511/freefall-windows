@@ -17,7 +17,7 @@ from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Co
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
-from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
+from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside, terminal_confirm
 from ..tasks.routines import Recording
 
 
@@ -123,20 +123,21 @@ class WireGate(SafetyGate):
         self.s = session
         cfg = session.cfg
         live = session.mode != "dry-run"
+        safety_on = bool(getattr(cfg, "safety_checks", True))
         super().__init__(
             decider,
             live=live,
             confirm=self.ask,
             threshold=cfg.risk_threshold,
             timeout_s=cfg.risk_timeout_s,
-            # risk_check = "off" only applies to dry runs. In background and
-            # drive mode, sends, deletes, purchases, payments and credentials
-            # are always risk-checked, whatever the config file says; they ask
-            # first unless the user turned confirmations off in the app.
-            mode=cfg.risk_check if not live else "mutating",
-            confirmations=getattr(session, "confirmations", True),
+            # risk_check = "off" only applies to dry runs unless safety_checks
+            # itself is disabled. In background and drive mode, sends, deletes,
+            # purchases, payments and credentials are otherwise risk-checked.
+            mode="off" if not safety_on else (cfg.risk_check if not live else "mutating"),
+            confirmations=getattr(session, "confirmations", True) and safety_on,
             platform=getattr(session, "platform", None),
             fast_path=cfg.risk_fast_path,
+            safety_checks=safety_on,
         )
 
         self.held = session.held
@@ -167,6 +168,11 @@ class WireGate(SafetyGate):
 
     async def ask(self, cmd, verdict):
         s = self.s
+        if s.local and getattr(s, "local_confirm", False):
+            await s.label("Waiting for you")
+            approved = await terminal_confirm(cmd, verdict)
+            await s.label("Working")
+            return approved
         key = uuid.uuid4().hex
         await s.label("Waiting for you")
         # A floor on the target names what the line lands on: `press space
@@ -283,7 +289,14 @@ class WireSink(Executor):
             await s.publish_tasks()
         if s.local:
             s.sent_cmd_id = s.cmd_id  # runs here, in the brain: not withdrawn
-            res = await super().execute(cmd, frame)
+            local = getattr(s, "local_executor", None)
+            if local is not None:
+                # Local Windows Live: nobody else can post the input, so use
+                # the real Executor instead of the remote client's dry-run
+                # stand-in. Remote sessions never take this path.
+                res = await local.execute(cmd, frame)
+            else:
+                res = await super().execute(cmd, frame)
             if cmd.verb == "scroll" and res.error is None:
                 s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
             return res
@@ -659,7 +672,10 @@ class SessionBrain(Brain):
             raise ValueError("need a frame and at least one command")
         # The table read for this frame, as a planner turn waits for it
         # (BrainLoop._turn): the client sends it just after the frame.
-        table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+        table = (
+            await self.elements.wait_for(frame.seq, frame.width, frame.height, display=frame.display)
+            if self.elements else None
+        )
         commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
         if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
             raise ValueError("invalid command batch")
@@ -678,7 +694,9 @@ class SessionBrain(Brain):
                         # the table for the newest frame: an earlier line of
                         # the batch may have opened a dialog.
                         newest = self.ring.newest() or frame
-                        self.table = await self.elements.wait_for(newest.seq, frame.width, frame.height)
+                        self.table = await self.elements.wait_for(
+                            newest.seq, frame.width, frame.height, display=frame.display
+                        )
                     t = self.clock.now()
                     await self._dispatch(cmd, ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t), frame)
                     last = self.timings[-1].extra

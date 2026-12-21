@@ -224,6 +224,55 @@ def test_qwen_dispatches_on_arguments_done():
     assert asyncio.run(anext(b.events())) == LiveEvent("tool_call", call_id="c1", name="say", args={"text": "hi"})
 
 
+def test_qwen_text_deltas_and_plural_token_details():
+    b = QwenOmniBackend(api_key="k")
+    messages = [
+        {"type": "conversation.item.input_audio_transcription.delta", "text": "你好"},
+        {"type": "conversation.item.input_audio_transcription.completed", "transcript": "你好。"},
+        {"type": "response.text.delta", "delta": "我在"},
+        {"type": "response.done", "response": {
+            "status": "completed",
+            "usage": {
+                "input_tokens_details": {"text_tokens": 10, "audio_tokens": 2},
+                "output_tokens_details": {"text_tokens": 3, "audio_tokens": 0},
+            },
+        }},
+    ]
+    b._ws = Mock(recv=AsyncMock(side_effect=map(json.dumps, messages)))
+
+    async def run():
+        events = b.events()
+        assert await anext(events) == LiveEvent("transcript_in", text="你好")
+        assert await anext(events) == LiveEvent("transcript_in", text="你好。", final=True)
+        assert await anext(events) == LiveEvent("transcript_out", text="我在")
+        usage = await anext(events)
+        assert usage.kind == "usage"
+        assert (usage.usage.in_text, usage.usage.in_audio, usage.usage.out_text) == (10, 2, 3)
+        assert await anext(events) == LiveEvent("turn_complete")
+
+    asyncio.run(run())
+    assert b.session_update("sys", [])["session"]["input_audio_transcription"]["model"] == "qwen3-asr-flash-realtime"
+
+
+def test_qwen_holds_images_until_the_first_audio_chunk():
+    async def run():
+        b = QwenOmniBackend(api_key="k")
+        b._ws = AsyncMock()
+        first = Frame(jpeg(320, 160), 320, 160, 0)
+        second = Frame(jpeg(320, 160), 320, 160, 1)
+        assert await b.send_frame(first)
+        assert await b.send_frame(second)
+        assert b._ws.send.await_count == 0
+        await b.send_audio(tone(0.02, rate=16000), 16000)
+        calls = [json.loads(c.args[0]) for c in b._ws.send.await_args_list]
+        assert [c["type"] for c in calls] == ["input_audio_buffer.append", "input_image_buffer.append"]
+        assert calls[1]["image"] == base64.b64encode(second.jpeg).decode()
+        await b.send_frame(first)
+        assert json.loads(b._ws.send.await_args_list[-1].args[0])["type"] == "input_image_buffer.append"
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(("limit", "expected"), [(1, "FFFFF"), (2, "FCFFC"), (3, "FCCFC")])
 def test_openai_crops_keep_a_full_screen_in_context(limit, expected):
     from freefall.live.agent import LiveAgent
@@ -314,6 +363,23 @@ def local_session():
 
     s.ax_query = ax_query
     return s, seen
+
+
+def test_custom_instructions_reach_the_live_model():
+    instructions = "Keep spoken replies very short.\nUse Chinese when the user writes Chinese."
+
+    async def run():
+        s, _ = local_session()
+        s.cfg.custom_instructions = instructions
+        try:
+            await s.live_start()
+            return s.live.backend.system
+        finally:
+            await s.close()
+
+    system = asyncio.run(run())
+    assert "The user's standing instructions for tasks" in system
+    assert instructions in system
 
 
 @pytest.mark.parametrize("in_flight", [False, True])
@@ -778,6 +844,7 @@ def test_grounder_follows_the_provider_coordinate_space():
     def grounder(provider):
         g = ProviderGrounder.__new__(ProviderGrounder)
         g.provider, g.calls, g.input_tokens, g.output_tokens = provider, 0, 0, 0
+        g.zoom_enabled = False  # this test is about units, not the zoom refinement
         return g
 
     frame = Frame(jpeg(1000, 800), 1000, 800, 0.0)
@@ -1407,3 +1474,76 @@ def test_live_start_error_hides_proxy_passwords_with_slash_or_at(monkeypatch, ca
     for text in (shown, log):
         assert "InvalidProxy" in text and "127.0.0.1:9" in text
         assert "Pr0xy" not in text and "S3cret" not in text, text
+
+
+def test_live_act_waits_for_a_fresh_after_action_frame_before_returning():
+    async def run():
+        s, _ = local_session()
+        await s.live_start()
+        a = s.live
+        try:
+            found = await a.tool_find("Search button")
+            assert found["found"]
+            task = asyncio.create_task(a.tool_act([f'click @{found["ref"]}']))
+            await asyncio.sleep(0.05)
+            # Only the frame captured before the action exists so far. The
+            # tool result must not beat the screen it changed.
+            assert not task.done()
+            assert a.metrics.after_act_frame_ms == []
+            s.ring.push(Frame(jpeg(1280, 832), 1280, 832, s.clock.now()))
+            out = await asyncio.wait_for(task, 1.5)
+            return out, list(a.metrics.after_act_frame_ms)
+        finally:
+            await s.live_stop()
+
+    out, samples = asyncio.run(run())
+    assert out["ok"] and len(samples) == 1
+
+
+def test_live_act_does_not_hang_if_no_after_action_frame_arrives():
+    async def run():
+        s, _ = local_session()
+        await s.live_start()
+        a = s.live
+        try:
+            found = await a.tool_find("Search button")
+            assert found["found"]
+            out = await asyncio.wait_for(a.tool_act([f'click @{found["ref"]}']), 1.5)
+            return out, list(a.metrics.after_act_frame_ms)
+        finally:
+            await s.live_stop()
+
+    out, samples = asyncio.run(run())
+    assert out["ok"] and samples == []
+
+
+def test_denied_live_act_does_not_start_after_action_frame_measurement():
+    async def run():
+        s, _ = local_session()
+        await s.live_start()
+        a = s.live
+        try:
+            a.idle_gap_s = 0.05
+            found = await a.tool_find("Search button")
+            assert found["found"]
+
+            async def denied(lines):
+                return [f"{lines[0]} (denied: risk 1.00 (not confirmed))"]
+
+            s.live_act = denied
+            out = await asyncio.wait_for(a.tool_act([f'click @{found["ref"]}']), 1.5)
+            assert not out["ok"] and "denied:" in out["error"]
+            assert a.last_act_t is None
+
+            sent = a.metrics.frames_sent
+            s.ring.push(Frame(jpeg(1280, 832), 1280, 832, s.clock.now()))
+            for _ in range(100):
+                if a.metrics.frames_sent > sent:
+                    break
+                await asyncio.sleep(0.02)
+            assert a.metrics.frames_sent > sent
+            return list(a.metrics.after_act_frame_ms)
+        finally:
+            await s.live_stop()
+
+    assert asyncio.run(run()) == []

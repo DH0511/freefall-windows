@@ -136,6 +136,11 @@ def needs_replan() -> Question:
         instructions=(
             "Given the latest screenshot and the plan in the text, is the plan stale "
             "(the screen changed in a way that makes the remaining steps wrong, e.g. a "
-            "dialog, error, login wall or a different app appeared)?"
+            "dialog, error, login wall or a different app appeared)? "
+            "Changes that are the expected result of the actions already listed in "
+            "'Plan so far' are NOT stale: the requested app opening, a field being "
+            "filled, or the requested result appearing is ordinary progress. Answer "
+            "high only for an unexpected blocking or off-plan change, not for normal "
+            "progress made by the plan itself."
         ),
     )

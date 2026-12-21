@@ -48,6 +48,21 @@ def test_local_servers_loopback_does_not_hit_proxy(monkeypatch):
     assert all(not msg.startswith("reachable") for msg in status.values())
 
 
+def test_local_servers_survive_a_malformed_no_proxy_entry(monkeypatch):
+    # Harnesses have been seen appending a bracketed IPv6 loopback; httpx
+    # rejects that in AsyncClient's constructor. Doctor must still finish.
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,::1,[::1]")
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.port)
+        return httpx.Response(503, text="down")
+
+    status = dict(asyncio.run(_local_servers(Config(), transport=httpx.MockTransport(handler))))
+    assert set(status) == {"ollama", "lmstudio", "vllm"}
+    assert seen == [11434, 1234, 8000]
+
+
 def test_local_servers_sends_bearer_auth_when_ollama_api_key_is_set(monkeypatch):
     # public #1276, #1283: Ollama's key goes to Ollama's address only.
     token = "-".join(["synthetic", "ollama", "doctor"])

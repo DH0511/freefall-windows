@@ -8,7 +8,7 @@ from freefall.tasks import TaskStore
 from test_voice_local import _fake_capture
 
 
-def run_request(monkeypatch, tmp_path, title, script, *, max_turns=3):
+def run_request(monkeypatch, tmp_path, title, script, *, max_turns=3, extra_args=()):
     _fake_capture(monkeypatch)
     planner = script if isinstance(script, FakeProvider) else FakeProvider(script=script)
     monkeypatch.setattr("freefall.providers.get_provider", lambda *_: planner)
@@ -20,7 +20,7 @@ def run_request(monkeypatch, tmp_path, title, script, *, max_turns=3):
         max_turns=max_turns,
     )
     monkeypatch.setattr(cli, "load_config", lambda *_: cfg)
-    assert cli.main(["run", "--text", title, "--no-tap"]) == 0
+    assert cli.main(["run", "--text", title, "--no-tap", *extra_args]) == 0
     return [call["messages"][-1].content for call in planner.calls]
 
 
@@ -73,13 +73,27 @@ def test_a_job_that_runs_during_startup_does_not_duplicate_the_request(monkeypat
 
 
 def test_an_unfinished_task_can_be_explicitly_reactivated(monkeypatch, tmp_path):
-    run_request(monkeypatch, tmp_path, "unfinished", 'note "old note"\n', max_turns=1)
+    run_request(
+        monkeypatch, tmp_path, "unfinished", 'note "old note"\n', max_turns=1, extra_args=["--keep-unfinished"]
+    )
     prompts = run_request(monkeypatch, tmp_path, "new job", ["task activate 1\n", 'note "follow up"\ndone "ok"\n'])
     assert "[queued] unfinished" in prompts[0] and "old note" not in prompts[0]
     assert "[active] unfinished" in prompts[1] and "old note" in prompts[1]
     with closing(TaskStore(tmp_path / "tasks.sqlite")) as store:
         assert store.active().id == 1 and store.get(2).status == "done"
         assert store.notes(1) == ["old note", "follow up"]
+
+
+def test_a_failed_cli_request_is_not_left_queued_for_the_next_request(monkeypatch, tmp_path):
+    run_request(monkeypatch, tmp_path, "unfinished", 'note "old note"\n', max_turns=1)
+    prompts = run_request(monkeypatch, tmp_path, "new job", 'done "ok"\n')
+    assert "unfinished" not in prompts[0] and "old note" not in prompts[0]
+    assert "[active] new job" in prompts[0]
+    with closing(TaskStore(tmp_path / "tasks.sqlite")) as store:
+        assert [(t.title, t.status) for t in store.list()] == [("unfinished", "done"), ("new job", "done")]
+        assert store.summary() == "none"
+        kinds = [r[0] for r in store.db.execute("SELECT kind FROM history WHERE task_id=1 ORDER BY id")]
+        assert "task_abandoned" in kinds and "task_done" not in kinds
 
 
 def test_explicit_task_done_does_not_load_all_notes_or_log_completion_twice(monkeypatch, tmp_path):

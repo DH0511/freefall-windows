@@ -189,3 +189,69 @@ def test_a_dialog_that_opens_is_still_asked_about_with_its_frame():
     asked = [c for c in decider.calls if "needs_replan" in c["questions"]]
     assert asked and all(c["images"] == 1 for c in asked)
     assert brain.replans_skipped == 0
+
+
+def test_the_continuous_watcher_asks_when_no_turn_is_running():
+    """Between replies there is no per-turn watch alive. The ambient watcher
+    must still spot an unexpected dialog and interrupt with fresh feedback."""
+    decider = FakeDecider({"risk": 0, "needs_replan": 0.95})
+    brain, _ = _brain(decider)
+    brain.cfg.continuous_watch = True
+    brain.cfg.dry_run = False
+    brain.ring.push(_frame(1, 0.0, rect=[0, 0, W, H]), seq=1)
+    brain._watch_base = brain.ring.newest()
+    brain._last_dispatch_t = None
+
+    async def go():
+        watch = asyncio.create_task(brain._ambient_watch())
+        await asyncio.sleep(0.12)
+        brain.ring.push(_frame(2, brain.clock.now(), rect=BANNER), seq=2)
+        brain.elements.receive(_table(2))
+        for _ in range(50):
+            await asyncio.sleep(0.05)
+            if brain.interrupted.is_set():
+                break
+        interrupted, feedback = brain.interrupted.is_set(), list(brain.feedback)
+        watch.cancel()
+        await asyncio.gather(watch, return_exceptions=True)
+        return interrupted, feedback
+
+    interrupted, feedback = asyncio.run(go())
+    assert interrupted
+    assert any("unexpectedly" in line for line in feedback)
+    assert len(_asked(decider)) == 1
+
+
+def test_the_continuous_watcher_does_not_ask_for_a_small_change():
+    decider = FakeDecider({"risk": 0, "needs_replan": 0.95})
+    brain, _ = _brain(decider)
+    brain.cfg.continuous_watch = True
+    brain.cfg.dry_run = False
+    brain.ring.push(_frame(1, 0.0, rect=[0, 0, W, H]), seq=1)
+    brain._watch_base = brain.ring.newest()
+    brain._last_dispatch_t = None
+
+    async def go():
+        watch = asyncio.create_task(brain._ambient_watch())
+        await asyncio.sleep(0.12)
+        brain.ring.push(_frame(2, brain.clock.now(), rect=[10, 10, 4, 4]), seq=2)
+        await asyncio.sleep(0.35)
+        watch.cancel()
+        await asyncio.gather(watch, return_exceptions=True)
+
+    asyncio.run(go())
+    assert len(_asked(decider)) == 0
+    assert not brain.interrupted.is_set()
+
+
+def test_the_remote_session_uses_the_continuous_watcher():
+    """The app streams frames for the whole run.  Leaving the per-turn
+    watcher on makes every planned wait look like a surprise and can
+    interrupt the turn after our own click."""
+    from freefall.config import Config
+    from freefall.server.session import Session
+
+    session = Session(Config(provider="fake", decider="fake"))
+    session.local = False
+    session.mode, session.consent, session.modes = "drive", True, {"dry-run", "background", "drive"}
+    assert session.brain().cfg.continuous_watch is True

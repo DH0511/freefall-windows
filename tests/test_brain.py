@@ -192,6 +192,27 @@ def test_no_commands_produces_feedback():
     assert "no valid command lines" in provider.calls[1]["messages"][1].content
 
 
+def test_an_interrupted_turn_is_not_reported_as_an_empty_reply():
+    # A user takeover stops the stream, often before its first command line.
+    # The next turn must hear about the takeover, not a made-up "no valid
+    # command lines" complaint that blames the model for the interruption.
+    brain, provider, backend, _ = make(["click 10 10\n" + "x" * 2000, 'done "ok"\n'], delay=0.01)
+
+    async def go():
+        task = asyncio.create_task(brain.run("t"))
+        while not provider.calls:
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.03)
+        brain.interrupt("user mouse_move")
+        return await task
+
+    result = asyncio.run(go())
+    assert result.status == "done"
+    ctx2 = provider.calls[1]["messages"][1].content
+    assert "The user interrupted; re-check the screen before acting." in ctx2
+    assert "no valid command lines" not in ctx2
+
+
 def test_note_and_task_commands_update_store():
     brain, provider, backend, _ = make(['note "the button is blue"\ntask add "second job"\ndone "ok"\n'])
     asyncio.run(brain.run("first job"))
@@ -545,3 +566,71 @@ def test_a_change_stamped_with_the_dispatch_time_still_counts_as_a_change():
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("submit the form"))
     assert result.status == "done" and result.turns == 1 and len(provider.calls) == 1
+
+
+def test_spoken_follow_up_interrupts_and_replaces_the_running_task():
+    brain, provider, _, _ = make(
+        [
+            'click 10 10\nwait 1000\ndone "old task done"\n',
+            'done "new task done"\n',
+        ],
+        delay=0.05,
+        max_turns=4,
+        verify_done=False,
+    )
+    brain.task = "old task"
+    brain.transcript.append("old task")
+    task = brain.tasks.add("old task", activate=True)
+    brain.note_task_id = task.id
+    brain._prev_actions = ["click 10 10"]
+    brain._repeat_streak = 1
+    brain._done_summary = "stale"
+
+    async def go():
+        running = asyncio.create_task(brain.run("old task"))
+        while not provider.calls:
+            await asyncio.sleep(0.005)
+        changed = brain.hear_voice("new task")
+        result = await asyncio.wait_for(running, 5)
+        return changed, result
+
+    changed, result = asyncio.run(go())
+    assert changed and result.status == "done"
+    assert result.summary == "new task done"
+    assert brain.task == "new task"
+    assert brain.transcript == ["old task", "new task"]
+    assert brain.tasks.get(task.id).title == "new task"
+    assert "new task" in provider.calls[1]["messages"][1].content
+    assert "The user interrupted by voice" in provider.calls[1]["messages"][1].content
+    assert brain._repeat_streak == 0
+
+
+def test_a_tentative_voice_transcript_is_replaced_by_its_final():
+    brain, _, _, _ = make('done "ok"\n')
+    brain.task = "old task"
+    brain.transcript.append("old task")
+    assert brain.hear_voice("open set", partial=True)
+    assert brain.interrupted.is_set()
+    assert brain.transcript[-1] == "open set" and brain.task == "open set"
+    brain.interrupted.clear()
+    assert brain.hear_voice("open settings", partial=False)
+    assert brain.transcript == ["old task", "open settings"]
+    assert brain.task == "open settings"
+    assert brain._voice_live_text is None
+    assert sum("latest instruction" in f for f in brain.feedback) >= 1
+
+
+def test_custom_instructions_reach_the_planner_system_message():
+    instructions = "Always answer in Simplified Chinese.\nPrefer keyboard shortcuts to clicking."
+    brain, provider, _, _ = make(['done "ok"\n'], custom_instructions=instructions)
+    asyncio.run(brain.run("test"))
+    system = provider.calls[0]["messages"][0].content
+    assert "The user's standing instructions for tasks" in system
+    assert instructions in system
+
+
+def test_no_custom_instructions_leaves_the_planner_prompt_unchanged():
+    from freefall.brain.prompt import system_prompt
+
+    assert "standing instructions" not in system_prompt()
+    assert "standing instructions" not in system_prompt(custom_instructions="   \n ")

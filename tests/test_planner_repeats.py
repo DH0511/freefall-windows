@@ -40,6 +40,25 @@ def test_shorter_third_attempt_reports_only_the_skipped_prefix():
     assert "third attempt" in result.error and "click 1 1" in result.error and "click 20 20" not in result.error
 
 
+def test_a_runaway_reply_of_the_same_click_is_stopped_inside_that_turn():
+    """A real DeepSeek reply once contained 98 identical clicks in one turn.
+    The across-turn repeat guard did not see it because the beginning of the
+    turn differed from the turn before. Blind same-turn copies must be capped."""
+    brain, provider, backend, _ = _live("click 768 432\n" * 30, max_turns=10)
+    result = asyncio.run(brain.run("计算 7 加 8"))
+    assert result.status == "stuck" and result.turns == 1 and len(provider.calls) == 1
+    assert _clicks(backend) == 2  # allowed twice; the remaining 28 lines were skipped
+    assert "over and over in one turn" in result.error and "click 768 432" in result.error
+
+
+def test_one_stray_same_turn_duplicate_does_not_abort_useful_actions():
+    script = 'click 746 519\nclick 746 519\nclick 746 519\ntype "cats"\n'
+    brain, provider, backend, _ = _live([script, 'done "searched"\n'], max_turns=4)
+    result = asyncio.run(brain.run("search cats"))
+    assert result.status not in {"stuck", "error"} and _clicks(backend) == 2
+    assert any(e.kind == "unicode" for e in backend.posted)
+
+
 def test_retries_with_a_changed_screen_can_make_progress():
     brain, _, backend, _ = _live('click 746 519\ndone "finished"\n', max_turns=4)
     _screen_moves_after_each_action(brain)
@@ -68,10 +87,24 @@ def test_stuck_error_omits_typed_text(verb):
     assert "type [redacted]" in result.error and "sample message" not in result.error
 
 
-def test_different_text_after_two_attempts_is_still_a_new_action():
+def test_different_text_after_a_skipped_duplicate_is_still_a_new_action():
     brain, _, backend, _ = _live(['type "one"\n', 'type "one"\n', 'type "two"\n'], max_turns=3)
     asyncio.run(brain.run("fill the box"))
-    assert [e.text for e in backend.posted if e.kind == "unicode"] == ["one", "one", "two"]
+    assert [e.text for e in backend.posted if e.kind == "unicode"] == ["one", "two"]
+
+
+def test_repeating_a_successful_type_is_skipped_even_when_the_screen_changed():
+    # A successful type changes pixels. That is the result of the typing, not
+    # progress that makes typing the very same text again useful.
+    brain, provider, backend, _ = _live(
+        ['type "one"\n', 'type "one"\n', 'done "typed one"\n'], max_turns=3
+    )
+    _screen_moves_after_each_action(brain)
+    result = asyncio.run(brain.run("fill the box"))
+    assert [e.text for e in backend.posted if e.kind == "unicode"] == ["one"]
+    assert result.status != "stuck" and len(provider.calls) == 3
+    feedback = provider.calls[2]["messages"][1].content
+    assert "already typed successfully" in feedback and "Do not type it again" in feedback
 
 
 @pytest.mark.parametrize("rest", ["", 'click 30 10\ndone "selected"\n'])

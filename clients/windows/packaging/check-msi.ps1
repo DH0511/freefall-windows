@@ -17,7 +17,7 @@
   Both msiexec logs are written next to the MSI.
 
 .EXAMPLE
-  pwsh clients/windows/packaging/check-msi.ps1 -Msi clients/windows/packaging/out/Freefall-0.3.0-x64.msi
+  pwsh clients/windows/packaging/check-msi.ps1 -Msi clients/windows/packaging/out/Freefall-0.3.1-x64.msi
 #>
 param(
   [Parameter(Mandatory = $true)] [string] $Msi,
@@ -36,6 +36,7 @@ if (-not $Version) {
 $Logs = Split-Path -Parent $Msi
 $InstallDir = Join-Path $env:ProgramFiles "Freefall"
 $Shortcut = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\Freefall.lnk"
+$DesktopShortcut = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\Freefall 桌面.lnk"
 $UninstallKeys = @(
   "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
   "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
@@ -111,6 +112,13 @@ $Want = Join-Path $InstallDir "freefall.cmd"
 if ($Link.TargetPath -ne $Want) { throw "the Start menu entry points at '$($Link.TargetPath)', expected '$Want'" }
 Write-Host "Start menu: Freefall -> $($Link.TargetPath)"
 
+if (-not (Test-Path -LiteralPath $DesktopShortcut)) { throw "no desktop app entry at $DesktopShortcut" }
+$DesktopLink = (New-Object -ComObject WScript.Shell).CreateShortcut($DesktopShortcut)
+$WantDesktop = Join-Path $InstallDir "brain\python\pythonw.exe"
+if ($DesktopLink.TargetPath -ne $WantDesktop) { throw "the desktop entry points at '$($DesktopLink.TargetPath)', expected '$WantDesktop'" }
+if ($DesktopLink.Arguments -notmatch "freefall\.cli app") { throw "the desktop entry arguments are '$($DesktopLink.Arguments)'" }
+Write-Host "Start menu: Freefall 桌面 -> $($DesktopLink.TargetPath) $($DesktopLink.Arguments)"
+
 $Python = Join-Path $InstallDir "brain\python\python.exe"
 & $Python -I -B -c "import freefall.cli, pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities; print('installed brain imports')"
 if ($LASTEXITCODE -ne 0) { throw "the installed brain does not import" }
@@ -119,6 +127,7 @@ Write-Host "uninstall"
 Invoke-Msiexec @("/x", "`"$Msi`"", "/qn", "/norestart", "/l*v", "`"$(Join-Path $Logs 'uninstall.log')`"")
 if (Get-AppsEntry) { throw "Apps and features still lists Freefall after uninstall" }
 if (Test-Path -LiteralPath $Shortcut) { throw "the Start menu entry is still there after uninstall" }
+if (Test-Path -LiteralPath $DesktopShortcut) { throw "the desktop Start menu entry is still there after uninstall" }
 if (Test-Path -LiteralPath $InstallDir) { throw "$InstallDir is still there after uninstall" }
 if ((Get-MachinePathEntries) -contains $BinDir) { throw "machine PATH still has $BinDir after uninstall" }
 Write-Host "install check: PASS"

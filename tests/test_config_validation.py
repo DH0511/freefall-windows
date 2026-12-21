@@ -90,3 +90,10 @@ def test_valid_values_still_load(tmp_path):
         False,
         ["com.apple.Safari"],
     )
+
+
+def test_clipboard_fast_path_setting_roundtrip_and_bounds(tmp_path):
+    cfg = load_config(write(tmp_path, "clipboard_type = false\nclipboard_type_threshold = 120\n"))
+    assert cfg.clipboard_type is False and cfg.clipboard_type_threshold == 120
+    with pytest.raises(ConfigError, match="clipboard_type_threshold"):
+        load_config(write(tmp_path, "clipboard_type_threshold = 0\n"))

@@ -86,8 +86,9 @@ def test_dependencies_install_from_the_windows_hash_lock():
     assert "& $HostPython -I $LockTool check-lock --target windows" in SCRIPT
     assert '$env:PIP_CONFIG_FILE = "nul"' in SCRIPT and 'Name -like "PIP_*"' in SCRIPT
     assert '"--no-deps"' in SCRIPT
+    assert '$IndexUrl = "https://pypi.org/simple"' in SCRIPT
     assert (
-        '$Locked = @("--require-hashes", "--only-binary", ":all:", "--index-url", "https://pypi.org/simple", "-r", $Lock)'
+        '$Locked = @("--require-hashes", "--only-binary", ":all:", "--index-url", $IndexUrl, "-r", $Lock)'
         in SCRIPT
     )
     assert "& $Pip @Common @Locked --target $SitePackages --report $Report" in SCRIPT

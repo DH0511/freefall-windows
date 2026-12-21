@@ -14,6 +14,38 @@
   <img src="https://img.shields.io/badge/Linux-preview-555555" alt="Linux preview">
 </p>
 
+> **Local Windows self-build 0.3.1.** This checkout is a local fork of
+> [upstream Freefall](https://github.com/walidboulanouar/freefall). It enables
+> `--mode drive` after the terminal consent gate, adds the Start menu mode
+> chooser (Desktop drive / one-app drive / one-app background / Guide / Dry-run / Voice session /
+> Desktop with accessibility / Browser research / Qwen Live), and updates the Windows docs
+> and packaging tests. In the voice session the microphone stays open while
+> the task runs: a later spoken request interrupts and replaces it, and a
+> spoken "stop" ends it. `freefall live` (menu choice 9) adds a real two-way Qwen-Omni-Realtime
+> voice + continuous-screen session where speaking again redirects the task.
+> `freefall live --log --runs-dir DIR` additionally keeps a local JSONL transcript
+> and timing summary in DIR; logging is opt-in and the file may contain spoken text.
+> The Start menu also has **Freefall 桌面**: a local window for Live with a
+> consent checkbox, start/stop controls, a conversation view and clickable
+> confirmation prompts. It opens as a Chrome/Edge app window backed by a
+> loopback-only Python server (no terminal). `freefall app` (alias `desktop`)
+> is the same command, also available from `freefall desktop --no-window` for
+> diagnostics. While it runs, a tray icon stays available: left-click it or
+> press `Ctrl+Shift+Space` to show or tuck the desktop window, and use its
+> right-click menu to stop immediately or exit. Set `summon_hotkey = ""` in
+> the config to disable the global shortcut; if the shortcut is already owned
+> by another app, the tray keeps working and a warning is logged.
+> After a successful action it briefly waits for a newer changed screen frame
+> before continuing, so the next model turn has feedback from that action.
+> It also watches the screen for an unexpected change, renders model draw
+> commands in a click-through Windows overlay,
+> refuses to repeat the same successful typing action, and gives the
+> Windows CLI the foreground window's UI Automation controls as numbered
+> elements. It is unsigned
+> and is not an upstream release; the
+> Windows-preview wording elsewhere describes the upstream v0.3.0 baseline.
+> See [Freefall for Windows](clients/windows/README.md) for this build.
+
 <p align="center"><b>The #1 open-source alternative to OpenAI Skydive. Talk, it clicks.</b></p>
 
 <p align="center">
@@ -206,7 +238,19 @@ freefall run --voice --provider gemini:gemini-3.1-flash-lite           # microph
 freefall run --voice-file hello.wav --provider gemini:gemini-3.1-flash-lite
 freefall run --voice-file hola.wav --stt whisper-local --stt-language es   # voice stays on this Mac (below)
 freefall replay runs/                                                  # timing table of the last run
+freefall history runs/ --limit 10                                      # recent tasks and opt-in Live sessions
 ```
+
+On the local Windows self-build, a plain-language research request can also
+use the built-in browser-research workflow instead of clicking a browser
+blindly. `freefall run --text "search the web for Shanghai weather today and
+summarize it"` recognises the request automatically. It can also be run
+directly as `freefall browse "Shanghai weather today" --limit 3 --read 2
+--output report.md`: installed Chrome searches Bing, opens the top results,
+reads their visible text, and the configured model writes a cited Markdown
+summary. Chinese questions are translated to English search keywords first.
+This is a headless search/read/summarize command, not a full interactive
+browser agent; sites behind logins or CAPTCHAs may not be readable.
 
 ### Voice that stays on your Mac
 
@@ -234,14 +278,41 @@ freefall notes                                                         # list th
 freefall notes remove Mail                                             # or: freefall notes clear
 ```
 
+`freefall settings` shows the configuration actually in effect (including file and environment overrides), and `freefall settings --json` prints the same for scripts. Change one scalar top-level setting without editing the TOML by hand:
+
+```bash
+freefall settings set confirmations true
+freefall settings set fps 2
+```
+
+The command keeps the rest of the file intact and refuses a value that would make the config invalid. Restart a running Freefall session to pick up a change. API key values are never displayed; per-app notes live in `freefall notes`.
+
+On the Windows self-build, `freefall settings ui` (optionally `freefall settings --config PATH ui --port 8767 --no-open`) opens the same scalar settings in a local browser form. It binds only to `127.0.0.1`, uses a per-run anti-forgery token, and writes all changed fields atomically after validating the whole form. The page never includes API keys, screenshots or transcripts; press Ctrl+C in the terminal to stop it. Restart a running session or the brain after saving.
+
+`custom_instructions` adds the user's standing preferences to both the planner system prompt and Live mode's prompt (up to 4000 characters). They guide how tasks are done but never override the current task or safety rules. For example: `freefall settings set custom_instructions "Reply in Chinese; prefer keyboard shortcuts."`; restart the task to apply it.
+
+On the Windows CLI path, `action_pause_s` adds a short rest after each successful live input batch without changing the model: 0 is fastest, while 0.05–0.3 gives slow apps time to repaint. It must be between 0 and 10 seconds. For example `freefall settings set action_pause_s 0.1`; restart the task to apply it.
+
+`escalation_provider` optionally names a stronger planner for the turns where planning matters most. It takes the first planning turn of a task when `escalation_first = true` (the default), and the next planning turn after `escalation_after` consecutive turns produced no usable command (the default is 2). Routine turns stay on `provider`; after the stronger model gets a usable command, the failure count resets. A failed model call also tries the escalation provider for that turn's one immediate retry. It is only for planning turns, not instant app actions or Live actions, and an empty value turns it off. For example:
+
+```bash
+freefall settings set escalation_provider openai-compatible:qwen3.8-max-0902
+freefall settings set escalation_after 2
+freefall settings set escalation_first true
+```
+
+The Windows self-build's config uses qwen3.8-flash as `provider` and qwen3.8-max-0902 for these rare escalation turns. The setting is blocked in an untrusted workspace config, like `provider`; it is included in the provider allowlist and its requests go through the same API-key/base-URL path as the main provider. It stays in `freefall settings` because it is a scalar top-level setting. Restart a running task to pick it up.
+
+On Windows, `clipboard_type` (default true) lets long `type` text (at least `clipboard_type_threshold` characters, default 40) go through one Ctrl+V instead of one `SendInput` per character. The previous clipboard is restored afterwards. If the clipboard currently holds anything other than plain text (or access is refused), Freefall falls back to the normal Unicode path instead of discarding it. Set `clipboard_type false` to always type at the old speed; `clipboard_type_threshold` must be 1–1000.
+
 ## Live mode (preview)
 
-Live mode keeps one realtime multimodal model connected: it hears you continuously, sees the screen as it changes (about one frame per second while you talk, fewer when idle) and acts through tool calls while you are still speaking. It is separate from the `--live` flag, which only turns off dry-run.
+Live mode keeps one realtime multimodal model connected: it hears you continuously, sees the screen as it changes and acts through tool calls while you are still speaking. It is separate from the `--live` flag, which only turns off dry-run. The Windows `qwen-webrtc:` transport sends a real RTP video track at up to 2 fps plus 48 kHz microphone audio; the other transports send changed still images (about one frame per second while you talk, fewer when idle).
 
 - **Tools.** `act` runs command lines, `find` resolves a described target from the target app's accessibility tree first and falls back to a grounding model, `check` asks the decision model whether something is done, `say` shows text in the speech bubble, and `task` hands longer multi-step work to the regular planner.
 - **Same safety.** Every action goes through the same gate as the rest of Freefall: confirmation for sends, deletes, payments and credentials, the Dry-run, Background and Drive modes, and Esc twice. Raw coordinates are only accepted near something `find` returned.
 - **Privacy.** Live streams your voice and the whole screen to the Live model while it is on. In Private mode only the app you pick is captured and read: accessibility lookups read that app only and anything outside its windows is masked out of the frames. Password field values are never read in either mode.
-- **Providers.** `live_provider` in `freefall.toml`: `gemini-live:<model>` (default) or `openai-realtime:<model>`. `qwen:<model>` (Qwen Omni realtime) is experimental and untested: the CLI can use it, the app never offers it. `fake:fixture` runs offline for tests.
+- **Providers.** `live_provider` in `freefall.toml`: `gemini-live:<model>` (default), `openai-realtime:<model>`, `qwen:<model>` for Qwen Omni realtime over WebSocket with still-image updates, or `qwen-webrtc:<model>` for Qwen Omni realtime over WebRTC with a continuous RTP audio/video stream (Windows; install `freefall[webrtc]` when running from source — the Windows MSI bundles it). Qwen3.8-Omni-Flash-Realtime has been verified against the live API (audio transcription, streamed text, image updates, and function calls); the WebRTC transport has additionally passed a real screen-video → calculator-click → read-result task. Set `DASHSCOPE_API_KEY` and, in mainland China, `base_urls.dashscope = "https://dashscope.aliyuncs.com/api-ws/v1"` for the WebSocket transport. The WebRTC transport uses its own default endpoint and `base_urls.qwen-webrtc` override. On Windows, `freefall live` (terminal menu 9) is the local realtime host. `fake:fixture` runs offline for tests.
 
 Turn it on with **Live** in the app's popover, or headless with `app/build/freefall-client connect --target-app FixtureApp --mode background --live`. The headless client sends no microphone audio: Live sees the screen but does not hear you, so it is for tests and benchmarks, and its optional overlay never shows Listening. To talk to Live, use the app. `freefall bench live` compares Live mode with the planner loop on `FixtureApp`. It reports the runs, success rate, and median and p95 latencies. For the first action it also splits the time into capture to model response, model response to input posted, and posted to result back. Add `--clients headless,overlay` to run the same requests with the companion overlay the app shows. Every run, failures included, goes to `results.json`.
 
@@ -521,7 +592,8 @@ Freefall acts for you and stays out of your way, and you can always stop it:
 - **Background by default in the app.** It acts in your apps while your pointer stays put. Dry-run (plans, posts nothing) and Drive (real mouse and keyboard, its own opt-in in Settings) are one click away. The command line stays dry-run unless you pass `--live` and confirm.
 - **Asks only before what you cannot undo.** Sending a message or email, deleting, purchases and payments, and entering credentials ask first, and so do quitting an app and closing a window or tab. Settings > Safety turns these confirmations off; quitting an app and closing a window or tab still ask.
 - **Esc twice stops everything.** Press it twice within one second; held keys are released. `--live` refuses to start if it cannot listen for this.
-- **Your input wins.** In the CLI and in the app's Drive and Dry-run modes, moving the mouse or typing stops the agent. In Background mode you keep working in other apps while it acts, and Esc twice still stops it. With a gamepad, head pointer or other assistive pointer, set Settings > Safety > Pointer tolerance to Assistive: pointer drift no longer counts as taking over, while a deliberate move, a click or a key still does.
+- **One global Windows stop key.** In addition to Esc twice, `Ctrl+Alt+Shift+Q` stops the CLI from any app: the input tap registers it as a system-wide hotkey and triggers the same kill switch even when the Freefall terminal is not in front. If another app already owns that combination, Freefall warns and falls back to Esc twice. `freefall doctor` checks whether the combination is currently available without leaving it registered. Add `--tray` to `freefall run` for a notification-area icon with **Stop now** and **Close tray icon**; the helper goes away when the run ends. The Start-menu Python CLI modes (Accessible desktop, Guide with annotations, Voice session) turn the tray on automatically. Outside a run, `freefall tray` keeps a **Freefall is ready (no task running)** icon in the notification area until you choose **Close tray icon**; **Stop now** still sends the same emergency-stop hotkey to a running CLI.
+- **Your input wins.** In the CLI and in the app's Drive and Dry-run modes, moving the mouse or typing stops the agent. In Background mode you keep working in other apps while it acts, and Esc twice still stops it. With a gamepad, head pointer or other assistive pointer, set Settings > Safety > Pointer tolerance to Assistive: pointer drift no longer counts as taking over, while a deliberate move, a click or a key still does. On this Windows self-build, tiny pointer jitter under 4 px is ignored automatically; a larger pointer move, click, scroll or key still interrupts.
 - **Passwords stay out.** Password and secure field values are never read or sent.
 - **No telemetry.** Timing logs stay on your machine under `runs/`. Frames go only to the model providers you choose; use a local model if that is not acceptable.
 - **MCP stays local.** HTTP binds to `127.0.0.1` and requires a bearer token. Anyone with the token can use the same brain and see screen images. Share it only with trusted clients.
@@ -579,3 +651,19 @@ make test                     # Python tests, then Swift tests (CI runs the same
 MIT. See [LICENSE](LICENSE).
 
 The optional pointer lane talks to [Dexter-1 0.8B](https://huggingface.co/SteelmanLabs/Dexter-1-0.8B) by Steelman Labs, whose model and [server code](https://github.com/Steelman-Labs/dexter) are licensed under Apache 2.0. Neither is bundled; you run the server yourself.
+
+### Check the current setup
+
+```powershell
+freefall status --json
+```
+
+The read-only status reports the provider, safety flags, continuous-watch setting, action pause and whether the local brain is running. It never calls a model.
+
+For a shareable local snapshot, run:
+
+```powershell
+freefall dashboard --runs runs --limit 10 --open
+```
+
+It writes a self-contained HTML dashboard (by default `DATA_DIR/dashboard.html`) with the current models, safety flags, standing instructions and recent runs. The file contains no API keys or screenshots and can be opened offline.

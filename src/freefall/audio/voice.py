@@ -33,6 +33,23 @@ INTENT_COMPLETE = dq.Question(
     ),
 )
 
+_CJK = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
+
+
+def spoken_word_count(text: str) -> int:
+    """Count speech units for the partial-intent threshold.
+
+    Chinese, Japanese and Korean do not put spaces between words, so
+    ``len(text.split())`` treats an entire sentence as one token and never
+    starts acting on a partial utterance. Count each CJK character as a unit,
+    while keeping ordinary whitespace word counting for other scripts.
+    """
+    cjk = len(_CJK.findall(text))
+    # Punctuation left behind after removing CJK characters is not a word;
+    # "停一下。" must not count as four units just because of its full stop.
+    other = sum(1 for token in _CJK.sub(" ", text).split() if any(ch.isalnum() for ch in token))
+    return cjk + other
+
 
 @dataclass
 class VoiceEvent:
@@ -87,6 +104,10 @@ class VoicePipeline:
     had_final_decision_failure: bool = field(default=False, init=False)
     on_intent: Callable[[str], Awaitable[None] | None] | None = None
     on_final: Callable[[str], Awaitable[None] | None] | None = None
+    # Fires only for an intent recognized while the speaker is still talking.
+    # Callers that already started their first task use this to interrupt it
+    # early instead of mistaking the final transcript for a new utterance.
+    on_partial_intent: Callable[[str], Awaitable[None] | None] | None = None
 
     async def _addressed(self, text: str, partial: bool = False) -> tuple[float | None, float]:
         """P(addressed to agent). For partials, batch `intent_complete` in the
@@ -136,13 +157,14 @@ class VoicePipeline:
             stt_ms = (time.perf_counter() - t0) * 1000
             ev = VoiceEvent("partial", text, time.monotonic() - start, stt_ms=stt_ms)
             self.events.append(ev)
-            if self._fired or len(text.split()) < self.min_words_for_intent:
+            if self._fired or spoken_word_count(text) < self.min_words_for_intent:
                 return
             p, dms = await self._addressed(text, partial=True)
             if accept_partials and p is not None and p >= self.act_threshold and not self._fired:
                 self._fired = True
                 pending_fired = True
                 self.events.append(VoiceEvent("intent", text, time.monotonic() - start, p, stt_ms, dms))
+                await self._emit(self.on_partial_intent, text)
                 await self._emit(self.on_intent, text)
 
         async def finish_utterance(pcm: bytes, rate: int) -> None:

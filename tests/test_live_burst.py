@@ -18,6 +18,7 @@ from freefall.live.agent import LiveAgent
 from freefall.live.fake import FakeLiveBackend
 from freefall.live.gemini import GeminiLiveBackend
 from freefall.live.openai import OpenAIRealtimeBackend
+from freefall.live.qwen import QwenOmniBackend
 from freefall.types import Frame
 
 real_sleep = asyncio.sleep
@@ -80,11 +81,11 @@ def run_frames(monkeypatch, *, act_t, until, held=()):
             pass
 
     asyncio.run(go())
-    return sent, frames
+    return sent, frames, agent
 
 
 def test_changed_frames_burst_for_two_seconds_after_an_act(monkeypatch):
-    sent, _ = run_frames(monkeypatch, act_t=0.0, until=12.0)
+    sent, _, _ = run_frames(monkeypatch, act_t=0.0, until=12.0)
     burst = [t for t, _ in sent if t < 2.0]
     assert len(burst) >= 4  # 2 to 3 fps on changed frames
     # Then back to the usual rate: 1 fps while the act is recent, 1 per 3 s at rest.
@@ -96,14 +97,14 @@ def test_changed_frames_burst_for_two_seconds_after_an_act(monkeypatch):
 
 
 def test_at_rest_no_burst(monkeypatch):
-    sent, _ = run_frames(monkeypatch, act_t=None, until=10.0)
+    sent, _, _ = run_frames(monkeypatch, act_t=None, until=10.0)
     assert 1 <= len(sent) <= 10  # at most 1 per second
     assert all(b - a >= 1.0 - 1e-9 for (a, _), (b, _) in zip(sent, sent[1:]))
 
 
 def test_a_held_frame_is_never_sent_even_in_the_burst(monkeypatch):
     held = set(range(1, 9))  # every frame in the first two seconds is held
-    sent, frames = run_frames(monkeypatch, act_t=0.0, until=4.0, held=held)
+    sent, frames, _ = run_frames(monkeypatch, act_t=0.0, until=4.0, held=held)
     assert frames and any(f.meta["held"] for f in frames)
     assert sent  # frames flow again once the hold is over
     assert not any(f.meta["held"] for _, f in sent)
@@ -113,6 +114,7 @@ def test_a_held_frame_is_never_sent_even_in_the_burst(monkeypatch):
 def test_burst_rates_stay_within_each_api():
     assert GeminiLiveBackend.burst_fps <= GeminiLiveBackend.max_fps == 1.0  # Gemini's 1 fps cap
     assert 2.0 <= OpenAIRealtimeBackend.burst_fps <= 3.0
+    assert QwenOmniBackend.burst_fps <= QwenOmniBackend.max_fps == 1.0  # official recommendation: 1 fps
     assert 2.0 <= FakeLiveBackend.burst_fps <= 3.0
     agent = LiveAgent(Mock(), FakeLiveBackend(), None, None)
     agent.s.clock.now = lambda: 10.0
@@ -123,6 +125,61 @@ def test_burst_rates_stay_within_each_api():
     gemini = LiveAgent(agent.s, Mock(max_fps=1.0, burst_fps=1.0), None, None)
     gemini.last_act_t = 9.5
     assert gemini.frame_gap() == 1.0
+
+
+def test_live_summary_reports_measured_frame_freshness(monkeypatch):
+    sent, _, agent = run_frames(monkeypatch, act_t=0.0, until=3.0)
+    agent.resolver = Mock(stats={})
+    summary = agent.summary()
+    latency = summary["latency"]
+    assert latency["frame_age_ms"]["n"] == len(sent) == summary["frames_sent"]
+    assert latency["frame_age_ms"]["max_ms"] >= latency["frame_age_ms"]["p50_ms"] >= 0
+    assert latency["after_act_frame_ms"]["n"] >= 1
+    assert latency["after_act_frame_ms"]["p50_ms"] >= 0
+
+
+def test_live_summary_reports_speech_end_to_reply_and_action_timing():
+    from freefall.live.agent import LiveMetrics
+    from freefall.live.base import LiveEvent
+
+    now = [10.0]
+    s = Mock()
+    s.clock.now = lambda: now[0]
+    s.emit = AsyncMock()
+    s.emit_media = AsyncMock()
+    s.tasks = set()
+    s.frame_hold = None
+    s.frames_held = None
+    backend = Mock()
+    backend.name = "qwen-realtime:test"
+    backend.model = "qwen3.8-omni-flash-realtime"
+    backend.full_duplex = False
+    agent = LiveAgent(s, backend, None, None)
+    agent.metrics = LiveMetrics(started_t=10.0)
+
+    async def go():
+        await agent._on_event(LiveEvent("activity", active=True))
+        now[0] = 11.0
+        await agent._on_event(LiveEvent("activity", active=False))
+        now[0] = 11.1
+        await agent._on_event(LiveEvent("activity", active=False))  # provider duplicate
+        now[0] = 11.4
+        await agent._on_event(LiveEvent("transcript_out", text="好"))
+        now[0] = 11.7
+        await agent._on_event(LiveEvent("transcript_out", text="的"))
+        now[0] = 12.0
+        await agent._on_event(LiveEvent("tool_call", name="say", args={"text": "hi"}, call_id="c1"))
+        for t in list(agent.tasks):
+            t.cancel()
+            await asyncio.gather(t, return_exceptions=True)
+
+    asyncio.run(go())
+    agent.resolver = Mock(stats={})
+    latency = agent.summary()["latency"]
+    assert latency["speech_end_to_reply_ms"]["n"] == 1
+    assert latency["speech_end_to_action_ms"]["n"] == 1
+    assert latency["speech_end_to_reply_ms"]["max_ms"] == 400.0
+    assert latency["speech_end_to_action_ms"]["max_ms"] == 1000.0
 
 
 def test_resolver_retries_when_a_changed_frame_arrives(monkeypatch):

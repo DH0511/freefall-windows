@@ -244,7 +244,10 @@ def check_lock(lock: dict[str, tuple[str, list[str]]], pins: dict[str, str], nam
 # the extras it ships, and the Python minor version it installs into.
 TARGETS = {
     "macos": (LOCK, "aarch64-apple-darwin", "darwin", BRAIN_EXTRAS, PY_MINOR),
-    "windows": (WINDOWS_LOCK, "x86_64-pc-windows-msvc", "win32", (), WINDOWS_PY_MINOR),
+    # The Windows package includes voice: its Start-menu entry offers microphone
+    # input, unlike the upstream preview which only installs the base brain.
+    # The WebRTC extra carries continuous audio+video for the Qwen-Omni Live path.
+    "windows": (WINDOWS_LOCK, "x86_64-pc-windows-msvc", "win32", ("voice", "webrtc"), WINDOWS_PY_MINOR),
 }
 
 

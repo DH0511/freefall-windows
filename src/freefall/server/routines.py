@@ -92,7 +92,7 @@ async def _replay(brain, routine: Routine) -> RunResult | None:
         frame = brain.ring.newest()
         if not frame or not brain.elements or step.action == "plan":
             return None
-        table = await brain.elements.wait_for(frame.seq, frame.width, frame.height)
+        table = await brain.elements.wait_for(frame.seq, frame.width, frame.height, display=frame.display)
         if _stopped(session, brain):
             return RunResult("stopped")
         frame = brain.ring.newest()

@@ -17,6 +17,12 @@ from ..safety.killswitch import KillSwitch
 from .quartz import OUR_TAG
 
 ESC_KEYCODE = 0x1B if sys.platform == "win32" else 53
+EMERGENCY_HOTKEY_LABEL = "Ctrl+Alt+Shift+Q"
+# Pointer drift of a few pixels is often a jittery mouse or a hand resting
+# on the trackpad while the agent is thinking.  It must not cancel the turn.
+# The Windows mouse hook passes real screen coordinates; a genuine move
+# (>= 4 px from the last reported pointer position) still takes over at once.
+MOUSE_MOVE_TAKEOVER_PX = 4
 
 
 class UserInputMonitor:
@@ -33,12 +39,24 @@ class UserInputMonitor:
         self.last_user_input: float | None = None  # time.monotonic
         self.user_events = 0
         self.error: str | None = None
+        self.hotkey_registered = False
+        self.hotkey_error: str | None = None
+        self._last_pointer: tuple[int, int] | None = None
+        self.jitter_ignored = 0
         self._loop = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
 
     # Exposed for tests: feed a synthetic event description.
-    def handle(self, kind: str, keycode: int | None, tagged: bool, now: float | None = None) -> None:
+    def handle(
+        self,
+        kind: str,
+        keycode: int | None,
+        tagged: bool,
+        now: float | None = None,
+        x: int | None = None,
+        y: int | None = None,
+    ) -> None:
         if tagged:
             return
         now = time.monotonic() if now is None else now
@@ -46,12 +64,28 @@ class UserInputMonitor:
             if self.killswitch.on_escape(now) and self.on_kill:
                 self.on_kill()
                 return
+        if x is not None and y is not None:
+            if kind == "mouse_move" and self._last_pointer is not None:
+                dx = x - self._last_pointer[0]
+                dy = y - self._last_pointer[1]
+                if dx * dx + dy * dy < MOUSE_MOVE_TAKEOVER_PX * MOUSE_MOVE_TAKEOVER_PX:
+                    self.jitter_ignored += 1
+                    return
+            self._last_pointer = (x, y)
         self.last_user_input = now
         self.user_events += 1
         if self.on_user_input:
             # The event's own time, not when its callback runs: the brain
             # judges a confirmation's answer keys by it (Brain._answers_prompt).
             self.on_user_input(kind, keycode, now)
+
+    def handle_hotkey(self) -> None:
+        """A system-wide stop hotkey fired, even while another app has focus."""
+        if self.killswitch.stopped:
+            return
+        self.killswitch.trigger(f"emergency hotkey ({EMERGENCY_HOTKEY_LABEL})")
+        if self.on_kill:
+            self.on_kill()
 
     def idle_for(self) -> float:
         if self.last_user_input is None:

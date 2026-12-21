@@ -30,6 +30,7 @@ from ..audio.utterance import is_stop
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
+from ..brain.prompt import custom_instructions_note
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
 
@@ -40,7 +41,8 @@ Act with tools as soon as the request is clear, even mid-sentence; harmless step
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
-    type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
+    type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300{'''
+    open "Name or URL" (Windows native open: open "计算器", open "记事本", open "下载", open "https://example.com"; always prefer open "..." instead of pressing win+r or Start search)''' if sys.platform == "win32" else ""}
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
 - find(target): check whether an element exists and where; returns a ref like t1.
@@ -66,7 +68,11 @@ HEARD_STOP = "refused: the user said stop; nothing runs until they ask again"
 TOOLS = [
     ToolSpec(
         "act",
-        'Run Freefall command lines in order (click @"target", type "text", press KEY, scroll, wait). Use @"description" or a find ref instead of coordinates.',
+        (
+            'Run Freefall command lines in order (open "app/folder/URL", click @"target", type "text", press KEY, scroll, wait). Use @"description" or a find ref instead of coordinates.'
+            if sys.platform == "win32"
+            else 'Run Freefall command lines in order (click @"target", type "text", press KEY, scroll, wait). Use @"description" or a find ref instead of coordinates.'
+        ),
         {
             "type": "object",
             "properties": {
@@ -134,6 +140,10 @@ class LiveMetrics:
     frames_sent: int = 0
     frames_skipped: int = 0
     crops_sent: int = 0
+    frame_ages_ms: list[float] = field(default_factory=list)
+    after_act_frame_ms: list[float] = field(default_factory=list)
+    speech_end_to_reply_ms: list[float] = field(default_factory=list)
+    speech_end_to_action_ms: list[float] = field(default_factory=list)
     audio_s: float = 0.0
     tool_calls: list[dict] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
@@ -142,6 +152,19 @@ class LiveMetrics:
     interrupts: int = 0
     errors: list[str] = field(default_factory=list)
     speech_events: list[tuple[float, bool]] = field(default_factory=list)
+
+
+def latency_stats(values: list[float]) -> dict[str, float | int]:
+    """Small JSON-safe latency summary: sample count, median, p95 and max (ms)."""
+    if not values:
+        return {"n": 0}
+    ordered = sorted(values)
+    return {
+        "n": len(ordered),
+        "p50_ms": round(ordered[len(ordered) // 2], 1),
+        "p95_ms": round(ordered[max(0, (95 * len(ordered) + 99) // 100 - 1)], 1),
+        "max_ms": round(ordered[-1], 1),
+    }
 
 
 def voiced(pcm: bytes, threshold: float = 0.01) -> bool:
@@ -264,6 +287,7 @@ class LiveAgent:
         busy_hold_s: float = 4.0,
         burst_s: float = 2.0,
         speak: bool = False,
+        custom_instructions: str = "",
     ):
         self.s = session
         self.backend = backend
@@ -282,6 +306,7 @@ class LiveAgent:
         # Spoken replies are opt-in: the model's voice goes to the client only
         # when it asked for it (live.start speak: true); transcripts always do.
         self.speak = speak
+        self.system_prompt = LIVE_PROMPT + custom_instructions_note(custom_instructions)
         self.last_voice_t = -1e9
         self.last_tool_t = -1e9
         self.trace: list[dict[str, Any]] = []
@@ -302,6 +327,17 @@ class LiveAgent:
         # denied one (waiting on act_lock) sees it change and does not run.
         self.denials = 0
         self.last_act_t: float | None = None
+        # Freshness/latency evidence for the local live.summary record. These
+        # are measured locally, never sent to the model.
+        # Set when an actually changed frame captured after the last action
+        # has been sent. tool_act waits briefly for this so the next model
+        # turn gets to see what its action changed, not only the pre-action
+        # screen it planned from.
+        self._after_act_frame = asyncio.Event()
+        self._speech_active = False
+        self._speech_end_t: float | None = None
+        self._awaiting_reply_after_speech = False
+        self._awaiting_action_after_speech = False
         self.agent_text = ""
         self.user_text = ""
         self.closed = False
@@ -316,7 +352,7 @@ class LiveAgent:
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
-        await self.backend.connect(LIVE_PROMPT, TOOLS)
+        await self.backend.connect(self.system_prompt, TOOLS)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),
@@ -352,6 +388,16 @@ class LiveAgent:
         except asyncio.QueueFull:
             pass
 
+    def awaiting_tools(self) -> bool:
+        """True while a provider-requested tool is still running.
+
+        A provider may send a little text such as "Okay, pressing Win+R"
+        before the tool call.  `turn_complete` for that response is not the
+        end of the task; the one-shot file client must wait for the response
+        after the tool result rather than closing the session on the preamble.
+        """
+        return any(not t.done() for t in self._tool_tasks.values())
+
     # ------------------------------------------------------------------- pumps
     async def _audio(self) -> None:
         while True:
@@ -367,11 +413,33 @@ class LiveAgent:
         """Seconds between frames right now (see __init__)."""
         now = self.s.clock.now()
         fast = 1.0 / max(0.05, self.backend.max_fps)
+        # A real WebRTC video track is a continuous stream: keep feeding it
+        # fresh changed screen frames at the transport rate even while idle.
+        # Explaining frames for token-billed image backends can stay sparse.
+        if getattr(self.backend, "continuous_video", False):
+            return fast
         if self.last_act_t is not None and now - self.last_act_t < self.burst_s:
             burst = getattr(self.backend, "burst_fps", self.backend.max_fps)
             return min(fast, 1.0 / max(0.05, burst))
         busy = now - self.last_voice_t < 1.0 or now - self.last_tool_t < self.busy_hold_s or bool(self.tasks)
         return fast if busy else max(fast, self.idle_gap_s)
+
+    async def _wait_for_after_act_frame(self, timeout: float) -> bool:
+        """Wait for one changed frame captured after the last action.
+
+        This is bounded and only waits when the frame pump is running. On a
+        static screen or a slow server rate limit the tool call still returns
+        after the timeout; the model can then call `check` or act again.
+        """
+        mark = getattr(self, "_after_act_frame", None)
+        if mark is None:
+            return False
+        try:
+            async with asyncio.timeout(timeout):
+                await mark.wait()
+            return True
+        except TimeoutError:
+            return False
 
     def frame_held(self, f: Frame) -> bool:
         """True while the client holds frames, or for a frame from before the
@@ -419,6 +487,21 @@ class LiveAgent:
                 self.metrics.crops_sent += 1
             if await self.backend.send_frame(send, note):
                 self.metrics.frames_sent += 1
+                now = self.s.clock.now()
+                if isinstance(now, (int, float)) and isinstance(f.t, (int, float)):
+                    # f.t is when the screen was captured on the session clock;
+                    # a low age means the model gets a fresh picture, not
+                    # queued old work. Clamp tiny rounding to zero.
+                    self.metrics.frame_ages_ms.append(max(0.0, (now - f.t) * 1000.0))
+                    mark = getattr(self, "_after_act_frame", None)
+                    if (
+                        self.last_act_t is not None
+                        and f.t > self.last_act_t
+                        and (mark is None or not mark.is_set())
+                    ):
+                        self.metrics.after_act_frame_ms.append(max(0.0, (now - self.last_act_t) * 1000.0))
+                        if mark is not None:
+                            mark.set()
                 last_sent = time.monotonic()
                 prev = img
 
@@ -450,6 +533,12 @@ class LiveAgent:
     async def _on_event(self, ev: LiveEvent) -> None:
         s = self.s
         if ev.kind == "tool_call":
+            # Tests and embedders may construct a LiveAgent with __new__ and
+            # only the fields needed for a tool-call replay. Those optional
+            # latency fields are not initialized in that case.
+            if getattr(self, "_awaiting_action_after_speech", False) and getattr(self, "_speech_end_t", None) is not None:
+                self.metrics.speech_end_to_action_ms.append(max(0.0, (s.clock.now() - self._speech_end_t) * 1000.0))
+                self._awaiting_action_after_speech = False
             if ev.call_id and (ev.call_id in self._tool_tasks or ev.call_id in self._answered):
                 # The same call again (a reconnect that resends it): never a
                 # second click. A running call answers when it finishes.
@@ -494,6 +583,9 @@ class LiveAgent:
         elif ev.kind == "transcript_out":
             if self.heard_stop:
                 return
+            if self._awaiting_reply_after_speech and ev.text and self._speech_end_t is not None:
+                self.metrics.speech_end_to_reply_ms.append(max(0.0, (s.clock.now() - self._speech_end_t) * 1000.0))
+                self._awaiting_reply_after_speech = False
             self.agent_text += ev.text
             await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=False)
         elif ev.kind == "audio_out":
@@ -502,13 +594,25 @@ class LiveAgent:
                 self.playing_until = max(now, self.playing_until) + len(ev.audio) / 2 / OUT_RATE
                 await s.emit_media(3, ev.audio)
         elif ev.kind == "activity":
-            self.metrics.speech_events.append((s.clock.now(), ev.active))
+            now = s.clock.now()
+            self.metrics.speech_events.append((now, ev.active))
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             if ev.active:
+                self._speech_active = isinstance(now, (int, float))
+                self._speech_end_t = None
+                self._awaiting_reply_after_speech = False
+                self._awaiting_action_after_speech = False
                 self.user_text = ""
                 if self.duplex:
                     self.heard_stop = False
                     await self._barge_in()
+            elif self._speech_active and self._speech_end_t is None and isinstance(now, (int, float)):
+                # Some providers repeat speech_stopped; measure only the end
+                # of a speech activity, never a duplicate event.
+                self._speech_active = False
+                self._speech_end_t = now
+                self._awaiting_reply_after_speech = True
+                self._awaiting_action_after_speech = True
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
             # Discard the partial reply before either turn_complete or the next reply arrives.
@@ -701,11 +805,26 @@ class LiveAgent:
                     out = await self.s.live_act([resolved])
                     status = out[-1] if out else "no result"
                     done.append(status)
-                    self.last_act_t = self.s.clock.now()
                     if act_failed(status):
                         if act_denied(status):
                             self.denials += 1
-                        return {"ok": False, "done": done, "error": status}
+                        notice = getattr(getattr(self.s, "elements", None), "last_notice", None)
+                        err_msg = f"{status} ({notice})" if notice else status
+                        return {"ok": False, "done": done, "error": err_msg}
+                    # Only a successful act starts the after-action timing and
+                    # invalidates the previous observation.  A denied or failed
+                    # act did not change the screen; recording it as an action
+                    # would charge the next unrelated frame to that act.
+                    self.last_act_t = self.s.clock.now()
+                    mark = getattr(self, "_after_act_frame", None)
+                    if mark is not None:
+                        mark.clear()
+                if getattr(self, "loops", None) and mark is not None:
+                    # Give the frame pump a chance to deliver the screen change
+                    # before the model replies. Qwen's 1 fps cap can otherwise
+                    # make the next response beat the first post-action frame.
+                    wait = max(0.25, min(1.25, 1.2 * self.frame_gap()))
+                    await self._wait_for_after_act_frame(wait)
         return {"ok": True, "done": done}
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
@@ -809,6 +928,12 @@ class LiveAgent:
             "crops_sent": m.crops_sent,
             "audio_s": round(m.audio_s, 1),
             "tool_calls": len(m.tool_calls),
+            "latency": {
+                "frame_age_ms": latency_stats(m.frame_ages_ms),
+                "after_act_frame_ms": latency_stats(m.after_act_frame_ms),
+                "speech_end_to_reply_ms": latency_stats(m.speech_end_to_reply_ms),
+                "speech_end_to_action_ms": latency_stats(m.speech_end_to_action_ms),
+            },
             "usage": json.loads(json.dumps(m.usage.__dict__)),
             "cost_usd": round(m.usage.cost(self.backend.model) + mins * PER_MINUTE.get(self.backend.model, 0.0), 5),
             "resolver": dict(self.resolver.stats),

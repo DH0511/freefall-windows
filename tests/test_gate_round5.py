@@ -22,6 +22,7 @@ from freefall.commands import parse_line
 from freefall.decide.local import risky
 from freefall.elements import parse_table
 
+from brain_host import as_brain_host
 from test_brain import make
 from test_elements import payload
 from test_gate_round3 import DELETE, REPORT, SEARCH, el, run
@@ -48,6 +49,28 @@ def test_backtab_or_escape_then_a_space_in_the_same_text_asks(monkeypatch, ch):
 def test_a_line_break_still_keeps_the_typed_field(monkeypatch):
     ran, asked = run(monkeypatch, [SEARCH], ['type #3 "Jev"\npress return\ndone "x"\n'])
     assert asked == [] and "press return" in ran
+
+
+def test_windows_start_search_keeps_a_known_search_field(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+    brain, _, _, _ = make('done "x"\n', platform="windows")
+    brain.table = parse_table(payload(SEARCH))
+    brain._plan(parse_line("press win", elements=brain.table))
+    assert brain._focus == {"role": "AXSearchField", "title": "Windows Start search"}
+    brain._plan(parse_line('type "notepad"', elements=brain.table))
+    plan = brain._plan(parse_line("press return", elements=brain.table))
+    assert plan["targets"] == [{"role": "AXSearchField", "title": "Windows Start search"}]
+
+
+def test_start_search_focus_does_not_leak_past_the_launch(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+    brain, _, _, _ = make('done "x"\n', platform="windows")
+    brain.table = parse_table(payload(SEARCH))
+    brain._plan(parse_line("press win", elements=brain.table))
+    brain._plan(parse_line('type "notepad"', elements=brain.table))
+    brain._plan(parse_line("press return", elements=brain.table))
+    assert brain._focus is None
+    assert brain._plan(parse_line("press return", elements=brain.table))["targets"] == []
 
 
 # ------------------------------------------------ 2: lines that never ran

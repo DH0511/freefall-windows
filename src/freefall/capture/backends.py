@@ -11,8 +11,9 @@ from __future__ import annotations
 import sys
 import threading
 import time
+import hashlib
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from ..types import DisplayGeometry
 from .gate import downscale, fit_size
@@ -46,6 +47,157 @@ def _wait(fn, timeout: float = 5.0):
     if not done.wait(timeout):
         raise CaptureError("ScreenCaptureKit timed out")
     return box["args"]
+
+
+def _sparse_signature(pixels, width: int, height: int, step: int = 16) -> bytes:
+    """Cheap change detector over the raw BGRA buffer (never a full decode)."""
+    view = memoryview(pixels)
+    h = hashlib.blake2s(digest_size=16)
+    for y in range(0, height, step):
+        row = y * width * 4
+        for x in range(0, width, step):
+            at = row + x * 4
+            h.update(view[at:at + 3])
+    return h.digest()
+
+
+def _win_window_rects(
+    names: list[str] | tuple[str, ...], *, prefer_exe: bool = False
+) -> list[tuple[int, int, int, int]]:
+    """Top-level visible window rectangles matching an exe stem or title.
+
+    Windows has no public bundle-id API.  The Python stack therefore names a
+    window by its executable (``notepad``) or a piece of its title.  When
+    ``prefer_exe`` is true (single-window privacy whitelist), an exact process
+    stem match wins over a substring title match so a terminal whose title
+    echoes ``--privacy-window notepad`` never steals the whitelist from
+    ``notepad.exe``.
+    """
+    if sys.platform != "win32" or not names:
+        return []
+    import ctypes
+    from ctypes import wintypes
+    from pathlib import Path
+
+    from .._win32 import ensure_dpi_aware
+
+    ensure_dpi_aware()
+    wanted = [str(name).strip().casefold() for name in names if str(name).strip()]
+    if not wanted:
+        return []
+    u = ctypes.windll.user32
+    k = ctypes.windll.kernel32
+    by_exe: list[tuple[int, int, int, int]] = []
+    by_title: list[tuple[int, int, int, int]] = []
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    u.IsWindowVisible.argtypes = [wintypes.HWND]
+    u.IsWindowVisible.restype = wintypes.BOOL
+    u.IsIconic.argtypes = [wintypes.HWND]
+    u.IsIconic.restype = wintypes.BOOL
+    u.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    u.GetWindowTextLengthW.restype = ctypes.c_int
+    u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    u.GetWindowTextW.restype = ctypes.c_int
+    u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u.GetWindowThreadProcessId.restype = wintypes.DWORD
+    u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    u.GetWindowRect.restype = wintypes.BOOL
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
+    ]
+    k.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    k.CloseHandle.restype = wintypes.BOOL
+
+    def visit(hwnd, _lparam):
+        if not u.IsWindowVisible(hwnd) or u.IsIconic(hwnd):
+            return True
+        size = max(1, u.GetWindowTextLengthW(hwnd) + 1)
+        title = ctypes.create_unicode_buffer(size)
+        u.GetWindowTextW(hwnd, title, size)
+        pid = wintypes.DWORD()
+        u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        exe = ""
+        if pid.value:
+            # PROCESS_QUERY_LIMITED_INFORMATION works without elevation.
+            h = k.OpenProcess(0x1000, False, pid.value)
+            if h:
+                try:
+                    path = ctypes.create_unicode_buffer(1024)
+                    got = wintypes.DWORD(len(path))
+                    if k.QueryFullProcessImageNameW(h, 0, path, ctypes.byref(got)):
+                        exe = Path(path.value).stem.casefold()
+                finally:
+                    k.CloseHandle(h)
+        low_title = title.value.casefold()
+        exe_match = exe in wanted
+        title_match = any(name in low_title for name in wanted)
+        if exe_match or title_match:
+            rect = wintypes.RECT()
+            if u.GetWindowRect(hwnd, ctypes.byref(rect)):
+                box = (rect.left, rect.top, rect.right, rect.bottom)
+                if exe_match:
+                    by_exe.append(box)
+                else:
+                    by_title.append(box)
+        return True
+
+    callback = enum_proc(visit)
+    u.EnumWindows.argtypes = [enum_proc, wintypes.LPARAM]
+    u.EnumWindows.restype = wintypes.BOOL
+    u.EnumWindows(callback, 0)
+    if prefer_exe and by_exe:
+        return by_exe
+    return by_exe + by_title
+
+
+def _mask_window_privacy(
+    image: Image.Image,
+    display: DisplayGeometry,
+    exclude_names: list[str] | tuple[str, ...] = (),
+    privacy_window: str = "",
+) -> Image.Image:
+    """Black out everything except (or inside) named Windows windows.
+
+    ``privacy_window`` is a privacy whitelist for single-window mode: only
+    that window's rectangle remains visible.  ``exclude_names`` redacts the
+    listed apps, as ``--exclude-app`` does on macOS.  Coordinates from Win32
+    are physical desktop pixels and ``image`` is still at physical size here
+    (before the CPU downscale).
+    """
+    if sys.platform != "win32" or (not exclude_names and not privacy_window):
+        return image
+
+    def local(rect):
+        left, top, right, bottom = rect
+        l = max(0, int(left - display.x))
+        t = max(0, int(top - display.y))
+        r = min(image.width, int(right - display.x))
+        b = min(image.height, int(bottom - display.y))
+        return (l, t, r, b) if r > l and b > t else None
+
+    if privacy_window:
+        try:
+            rects = _win_window_rects([privacy_window], prefer_exe=True)
+        except TypeError:
+            # Keep compatibility with unit-test stubs taking one argument.
+            rects = _win_window_rects([privacy_window])
+        cleared = Image.new("RGB", image.size)
+        for rect in rects:
+            box = local(rect)
+            if box is not None:
+                cleared.paste(image.crop(box), box)
+        return cleared
+    draw = ImageDraw.Draw(image)
+    for rect in _win_window_rects(exclude_names):
+        box = local(rect)
+        if box is not None:
+            # ImageDraw includes the end pixel, unlike the exclusive Win32 rect.
+            draw.rectangle((box[0], box[1], box[2] - 1, box[3] - 1), fill=(0, 0, 0))
+    return image
 
 
 class SCKBackend:
@@ -113,12 +265,34 @@ class SCKBackend:
 class MSSBackend:
     name = "mss"
 
-    def __init__(self) -> None:
+    def __init__(self, exclude_bundle_ids: list[str] | None = None, privacy_window: str = "") -> None:
         import mss
 
         # mss objects are thread-affine on Windows (capture runs on the
-        # Capturer thread), so create one per grab instead of sharing it.
+        # Capturer thread), so reuse one lazily per thread instead of creating
+        # and tearing down a fresh GDI/DXGI object on every frame.
         self._mss = mss.MSS
+        self._local = threading.local()
+        self._exclude = tuple(exclude_bundle_ids or ())
+        self._privacy_window = str(privacy_window or "").strip()
+
+    def _screen_for_thread(self):
+        sct = getattr(self._local, "sct", None)
+        if sct is None:
+            ctx = self._mss()
+            sct = ctx.__enter__() if hasattr(ctx, "__enter__") else ctx
+            self._local.sct = sct
+        return sct
+
+    def close(self) -> None:
+        """Release this thread's capture object (other threads are independent)."""
+        sct = getattr(self._local, "sct", None)
+        if sct is None:
+            return
+        self._local.sct = None
+        close = getattr(sct, "close", None)
+        if close is not None:
+            close()
 
     def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
         region = {
@@ -127,22 +301,37 @@ class MSSBackend:
             "width": int(display.width_pt),
             "height": int(display.height_pt),
         }
-        with self._mss() as sct:
-            shot = sct.grab(region)
+        shot = self._screen_for_thread().grab(region)
         # ScreenShot.bgra copies the whole buffer. Pillow can read raw directly
         # and still give us an independent RGB image.
         pixels = getattr(shot, "raw", None)
         if pixels is None:
             pixels = shot.bgra
+        width, height = shot.size
+        signature = _sparse_signature(pixels, width, height)
+        previous = getattr(self._local, "signature", None)
+        old_image = getattr(self._local, "image", None)
+        if (signature == previous and old_image is not None
+                and getattr(self._local, "max_edge", None) == max_edge):
+            # The sampled pixels match the previous raw frame exactly: skip
+            # Pillow decoding and the CPU downscale too.  Capturer's ChangeGate
+            # will still see the cached, independent RGB frame as unchanged.
+            return old_image
         img = Image.frombytes("RGB", shot.size, pixels, "raw", "BGRX")
-        return downscale(img, max_edge)
+        # Keep the physical-size frame for privacy cropping, then downscale.
+        img = _mask_window_privacy(img, display, self._exclude, self._privacy_window)
+        img = downscale(img, max_edge)
+        self._local.signature = signature
+        self._local.image = img
+        self._local.max_edge = max_edge
+        return img
 
 
-def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = None):
+def make_backend(
+    prefer: str = "auto", exclude_bundle_ids: list[str] | None = None, privacy_window: str = ""
+):
     errors = []
     if sys.platform == "win32":
-        if exclude_bundle_ids:
-            raise CaptureError("--exclude-app requires macOS. Windows captures the entire selected display.")
         if prefer in ("sck", "screencapturekit"):
             raise CaptureError("sck is macOS-only; use --capture-backend mss on Windows")
         if prefer == "auto":
@@ -154,7 +343,7 @@ def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = No
             errors.append(f"sck: {exc}")
     if prefer in ("auto", "mss"):
         try:
-            return MSSBackend()
+            return MSSBackend(exclude_bundle_ids=exclude_bundle_ids, privacy_window=privacy_window)
         except Exception as exc:
             errors.append(f"mss: {exc}")
     raise CaptureError("; ".join(errors) or f"unknown capture backend {prefer}")

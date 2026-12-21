@@ -7,8 +7,10 @@
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
 //! scripted accessibility tree, input recorder): nothing on this machine is
-//! captured or touched. Without `--fake` the OS backends are used once they
-//! exist. A headless client denies every confirmation.
+//! captured or touched. Without `--fake` the OS backends are used. A real
+//! run asks the terminal to accept its recipients before the first frame.
+//! `--mode drive` sends real desktop input in this self-built fork; Esc twice
+//! stops it and other user input takes over.
 
 use std::time::{Duration, Instant};
 
@@ -60,17 +62,11 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
-    }
+    // This local self-build enables Drive. The binary attaches the terminal
+    // consent gate to every real run, and run_with_output tells the brain the
+    // user accepted Drive (drive_consent) before any frame is sent. Upstream
+    // still marks the Windows Drive path as awaiting real-desktop validation;
+    // use it on this machine with that in mind, and test it with fakes first.
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
     if a.mode == Mode::Background && a.private.is_none() {
@@ -82,7 +78,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -215,6 +211,11 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    // The session only sends drive_consent for Mode::Drive. The brain accepts
+    // it from its owner (or when drive_allowed is set); without this the brain
+    // refuses every Drive command with "drive needs consent" before the
+    // terminal gate can even ask. The gate below still runs before any frame.
+    cfg.drive_consent = a.mode == Mode::Drive;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -513,6 +514,7 @@ mod tests {
     struct Received {
         frames: usize,
         kinds: Vec<String>,
+        creates: Vec<serde_json::Value>,
     }
 
     /// A WebSocket brain on a free loopback port that answers
@@ -530,6 +532,7 @@ mod tests {
             let mut got = Received {
                 frames: 0,
                 kinds: Vec::new(),
+                creates: Vec::new(),
             };
             while let Ok(msg) = ws.read() {
                 match msg {
@@ -545,6 +548,9 @@ mod tests {
                             }
                             _ => None,
                         };
+                        if kind == ev::SESSION_CREATE {
+                            got.creates.push(v);
+                        }
                         got.kinds.push(kind);
                         if let Some(reply) = reply {
                             ws.send(Message::text(reply)).unwrap();
@@ -751,14 +757,14 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_is_the_default_and_drive_is_refused() {
+    fn dry_run_is_the_default_and_drive_is_an_explicit_mode() {
         let a = parse_args(&s(&["--fake", "--text", "hi"])).unwrap();
         assert_eq!(
             (a.mode, a.fake, a.brain.as_str()),
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
-        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        assert_eq!(parse_args(&s(&["--mode", "drive"])).unwrap().mode, Mode::Drive);
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()
@@ -777,5 +783,50 @@ mod tests {
                 .as_deref(),
             Some("FixtureApp")
         );
+    }
+
+    #[test]
+    fn drive_consent_is_sent_only_for_drive_and_still_waits_for_yes() {
+        let path = consent_file("drive");
+        let args = |url: &str, mode: &str| {
+            parse_args(&s(&["--brain", url, "--text", "hi", "--seconds", "5", "--mode", mode])).unwrap()
+        };
+
+        // Drive asks the terminal before the first frame, and tells the brain
+        // only after that check passes. The brain then accepts the mode.
+        let (url, brain) = stub_brain(anthropic_brain());
+        let (hooks, asked) = real_hooks(&path, &[Some("\n")]);
+        let mut out = Vec::new();
+        run_with_output("test", &args(&url, "drive"), fakes::backends(None).0, hooks, |l| out.push(l))
+            .unwrap();
+        let got = brain.join().unwrap();
+        assert_eq!(got.creates.len(), 1);
+        assert_eq!(got.creates[0]["data"]["mode"], "drive");
+        assert_eq!(got.creates[0]["data"]["drive_consent"], true);
+        assert!(got.frames >= 1, "{out:?}");
+        assert!(!asked.borrow().is_empty(), "Drive still asks for consent");
+        assert!(out.iter().any(|l| l.contains("consent: accepted")), "{out:?}");
+
+        // Saying no sends no frame. A non-Drive run never claims drive consent.
+        let (url, brain) = stub_brain(anthropic_brain());
+        let denied = consent_file("drive-denied");
+        let (hooks, _) = real_hooks(&denied, &[Some("n\n")]);
+        let err =
+            run_with_output("test", &args(&url, "drive"), fakes::backends(None).0, hooks, |_| {})
+                .unwrap_err();
+        let got = brain.join().unwrap();
+        assert!(err.starts_with("no screen sent"), "{err}");
+        assert_eq!(got.frames, 0);
+        assert_eq!(got.creates[0]["data"]["drive_consent"], true);
+        let _ = std::fs::remove_dir_all(denied.parent().unwrap());
+
+        let (url, brain) = stub_brain(anthropic_brain());
+        let (hooks, _) = real_hooks(&path, &[]);
+        run_with_output("test", &args(&url, "dry-run"), fakes::backends(None).0, hooks, |_| {})
+            .unwrap();
+        let got = brain.join().unwrap();
+        assert_eq!(got.creates[0]["data"]["mode"], "dry-run");
+        assert!(got.creates[0]["data"].get("drive_consent").is_none());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

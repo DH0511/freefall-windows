@@ -15,6 +15,16 @@ from .._win32 import OUR_TAG
 
 WH_KEYBOARD_LL = 13
 WH_MOUSE_LL = 14
+WM_HOTKEY = 0x0312
+
+# One emergency stop even when Freefall's terminal is not in front.
+HOTKEY_ID = 0x4651  # "FQ"
+HOTKEY_VK = 0x51  # Q
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_NOREPEAT = 0x4000
+STOP_EVENT_NAME = "Local\\FreefallStop"
 
 WM_QUIT = 0x0012
 
@@ -104,11 +114,44 @@ def _api():
     user32.PeekMessageW.restype = wintypes.BOOL
     user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     user32.PostThreadMessageW.restype = wintypes.BOOL
+    user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+    user32.RegisterHotKey.restype = wintypes.BOOL
+    user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.UnregisterHotKey.restype = wintypes.BOOL
+    kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateEventW.restype = wintypes.HANDLE
+    kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+    kernel32.SetEvent.restype = wintypes.BOOL
+    kernel32.ResetEvent.argtypes = [wintypes.HANDLE]
+    kernel32.ResetEvent.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
     kernel32.GetCurrentThreadId.argtypes = []
     kernel32.GetCurrentThreadId.restype = wintypes.DWORD
     kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
     kernel32.GetModuleHandleW.restype = wintypes.HANDLE
     return user32, kernel32
+
+
+def signal_stop_event() -> None:
+    """Wake every active Freefall input monitor without synthesizing a hotkey.
+
+    The tray helper used to inject Ctrl+Alt+Shift+Q.  If another program owned
+    that shortcut (or registration had failed), those synthetic keys leaked
+    into the foreground app.  A session-local named event stays inside
+    Freefall and wakes only its listeners.
+    """
+    _user32, kernel32 = _api()
+    handle = kernel32.CreateEventW(None, True, False, STOP_EVENT_NAME)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not kernel32.SetEvent(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def run_hook(monitor) -> None:
@@ -132,10 +175,13 @@ def run_hook(monitor) -> None:
     def mouse_proc(n_code, wparam, lparam):
         if n_code >= 0:
             try:
-                parsed = mouse_event(int(wparam), MSLLHOOKSTRUCT.from_address(int(lparam)))
+                info = MSLLHOOKSTRUCT.from_address(int(lparam))
+                parsed = mouse_event(int(wparam), info)
                 if parsed:
                     kind, tagged = parsed
-                    monitor.handle(kind, None, tagged)
+                    # Real coordinates let UserInputMonitor ignore 1-3 px
+                    # pointer jitter while still taking over on any real move.
+                    monitor.handle(kind, None, tagged, x=int(info.pt.x), y=int(info.pt.y))
             except Exception:
                 pass
         return user32.CallNextHookEx(None, n_code, wparam, lparam)
@@ -157,6 +203,41 @@ def run_hook(monitor) -> None:
         return
     # Both callback objects stay in this stack frame until we unhook.
     monitor._hook_thread_id = int(kernel32.GetCurrentThreadId())
+    hotkey_ok = False
+    stop_event = None
+    stop_watch_stop = threading.Event()
+    stop_watcher = None
+    try:
+        hotkey_ok = bool(
+            user32.RegisterHotKey(
+                None, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, HOTKEY_VK
+            )
+        )
+        if hotkey_ok:
+            monitor.hotkey_registered = True
+            monitor.hotkey_error = None
+        else:
+            monitor.hotkey_error = f"Windows error {ctypes.get_last_error()}"
+    except Exception as exc:  # an optional convenience must not break the input tap
+        monitor.hotkey_error = str(exc)
+    try:
+        stop_event = kernel32.CreateEventW(None, True, False, STOP_EVENT_NAME)
+        if stop_event:
+            def watch_stop_event() -> None:
+                while not stop_watch_stop.is_set():
+                    if kernel32.WaitForSingleObject(stop_event, 100) == 0:
+                        kernel32.ResetEvent(stop_event)
+                        try:
+                            monitor.handle_hotkey()
+                        except Exception:
+                            pass
+
+            stop_watcher = threading.Thread(
+                target=watch_stop_event, name="freefall-stop-event", daemon=True
+            )
+            stop_watcher.start()
+    except Exception:
+        stop_event = None
     monitor._ready.set()
     try:
         while not monitor.error:
@@ -165,7 +246,20 @@ def run_hook(monitor) -> None:
                 raise ctypes.WinError(ctypes.get_last_error())
             if ret == 0:
                 break
+            if msg.message == WM_HOTKEY and int(msg.wParam) == HOTKEY_ID:
+                try:
+                    monitor.handle_hotkey()
+                except Exception:
+                    pass
     finally:
+        stop_watch_stop.set()
+        if stop_watcher is not None:
+            stop_watcher.join(1.0)
+        if stop_event:
+            kernel32.CloseHandle(stop_event)
+        if hotkey_ok:
+            user32.UnregisterHotKey(None, HOTKEY_ID)
+        monitor.hotkey_registered = False
         user32.UnhookWindowsHookEx(h_keyboard)
         user32.UnhookWindowsHookEx(h_mouse)
         monitor._hook_thread_id = None
@@ -181,3 +275,23 @@ def stop_hook(monitor) -> None:
     if thread is not None and thread.is_alive() and thread is not threading.current_thread():
         thread.join(timeout=2.0)
     monitor._hook_thread_id = None
+
+
+def probe_emergency_hotkey() -> tuple[bool, str]:
+    """Try the global stop shortcut once, then release it again.
+
+    Doctor uses this as a preflight warning only: another application may
+    already own the combination. It is not a permission check, and failure
+    does not break the input tap or the Esc-twice stop.
+    """
+    user32, _kernel32 = _api()
+    try:
+        ok = user32.RegisterHotKey(
+            None, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, HOTKEY_VK
+        )
+        if ok:
+            user32.UnregisterHotKey(None, HOTKEY_ID)
+            return True, ""
+        return False, f"Windows error {ctypes.get_last_error()}"
+    except Exception as exc:
+        return False, str(exc)

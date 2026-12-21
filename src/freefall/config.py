@@ -95,6 +95,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "risk_timeout_s",
         "risk_fast_path",
         "confirmations",
+        "safety_checks",
         "drive_allowed",
         "pointer",
         "dexter_url",
@@ -103,6 +104,9 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Where the screen and the voice go: a cloned repo must not pick
         # another company than the one the user chose.
         "provider",
+        # Sending a planning turn to a different company is as consequential
+        # as changing the main provider.
+        "escalation_provider",
         "stt",
         "stt_early",
         # Live mode streams screen frames and the microphone to live_provider,
@@ -116,6 +120,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "log_sessions",
         # Which display is captured, and the frame guard's allowed box.
         "display",
+        "privacy_window",
         "pointer_guard_box",
         # Per-app notes go into the planner prompt: a user who turned them off
         # keeps them off whatever a cloned repo says.
@@ -181,6 +186,7 @@ def check_base_url(vendor: str, url: str) -> None:
 # The repeat detector and Esc twice still stop a run that goes nowhere.
 DEFAULT_MAX_TURNS = 6
 DRIVE_MAX_TURNS = 10
+MAX_CUSTOM_INSTRUCTIONS = 4000
 
 
 @dataclass
@@ -198,6 +204,10 @@ class Config:
     ring_size: int = 8
     display: int = 0  # 0 = display under the cursor, else CGDirectDisplayID index (1-based)
     exclude_bundle_ids: list[str] = field(default_factory=list)
+    # Windows: show ONLY the window whose exe stem or title contains this
+    # text; everything outside it is black in the frame. Double-click-free
+    # one-app privacy mode for the Python (Live/UIA) stack.
+    privacy_window: str = ""
 
     # brain
     # 0: the mode's default, DRIVE_MAX_TURNS in Drive (and a live terminal
@@ -206,11 +216,41 @@ class Config:
     max_turns: int = 0
     max_seconds: float = 120.0
     max_tokens: int = 600
+    # Calm the hands without changing the planner: wait this many seconds
+    # after each successful live input command before asking for the next
+    # frame. 0 is the current immediate path; 0.05–0.3 gives apps time to
+    # repaint. This changes action speed, not model speed.
+    action_pause_s: float = 0.0
+    # Long text on Windows can go through Ctrl+V (with the prior plain-text
+    # clipboard restored afterwards) instead of one SendInput per character.
+    # Keep short text on the proven Unicode path. Defaults ON; open settings
+    # can turn it off or move the cutoff. Never used for rich clipboards.
+    clipboard_type: bool = True
+    clipboard_type_threshold: int = 40
+    # Small click-through status capsule above the target app while Live runs.
+    hud_overlay: bool = True
+    # Global summon / tuck shortcut for the Freefall desktop window. Empty
+    # disables it; the tray icon remains available in either case.
+    summon_hotkey: str = "ctrl+shift+space"
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000
+    # Standing preferences for every task (the planner prompt and Live mode).
+    # They never override the task or safety rules. Freefall never reads this
+    # from a workspace config file; only from the trusted user config.
+    custom_instructions: str = ""
+    # Planner escalation: use a stronger (usually slower/pricier) model for
+    # the first planning turn and after consecutive turns that produced no
+    # usable command. Empty = keep the normal provider on every turn.
+    escalation_provider: str = ""
+    escalation_after: int = 2
+    escalation_first: bool = True
 
     # safety
+    # Master switch for local unrestricted runs: False skips every risk check,
+    # confirmation prompt (including close/system shortcuts), deny-text filter,
+    # and open-script block, while keeping Escx2 / KillSwitch active.
+    safety_checks: bool = True
     risk_threshold: float = 0.6  # normalized 0..1; at or above needs confirmation
     risk_timeout_s: float = 2.5
     risk_check: str = "mutating"  # "mutating" | "off"
@@ -266,6 +306,11 @@ class Config:
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-live-1"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
+    # Draw the element-table #N badges onto a private copy of the planner
+    # screenshot.  The captured frame, ring and visible screen are untouched.
+    som_overlay: bool = True
+    # After a coarse full-frame grounder point, refine it on a 2x crop.
+    grounder_zoom: bool = True
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
@@ -606,6 +651,26 @@ def load_config(
         )
     if cfg.frames_per_turn < 1:
         raise ConfigError("frames_per_turn must be at least 1 (check FREEFALL_FRAMES_PER_TURN or the config file)")
+    if not (0.0 <= cfg.action_pause_s <= 10.0):
+        raise ConfigError(
+            f"action_pause_s must be between 0 and 10 seconds, not {cfg.action_pause_s!r} "
+            "(check FREEFALL_ACTION_PAUSE_S or the config file)"
+        )
+    if not isinstance(cfg.clipboard_type, bool):
+        raise ConfigError("clipboard_type must be true or false (check the config file)")
+    if not (1 <= cfg.clipboard_type_threshold <= 1000):
+        raise ConfigError("clipboard_type_threshold must be between 1 and 1000 characters (check the config file)")
+    if len(cfg.custom_instructions) > MAX_CUSTOM_INSTRUCTIONS or "\x00" in cfg.custom_instructions:
+        raise ConfigError(
+            f"custom_instructions must be text of at most {MAX_CUSTOM_INSTRUCTIONS} characters "
+            "(check the config file or FREEFALL_CUSTOM_INSTRUCTIONS)"
+        )
+    if cfg.escalation_after < 1:
+        raise ConfigError("escalation_after must be at least 1 (check the config file)")
+    if "\x00" in cfg.escalation_provider:
+        raise ConfigError("escalation_provider contains a NUL character (check the config file)")
+    if not isinstance(cfg.escalation_first, bool):
+        raise ConfigError("escalation_first must be true or false (check the config file)")
     early = str(cfg.stt_early or "auto").strip().lower()
     if early not in ("auto", "on", "off"):
         raise ConfigError(

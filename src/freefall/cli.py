@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import errno
 import json
 import os
@@ -32,6 +33,51 @@ DEFAULT_PING_MODELS = {
 # The narrowest terminal the report still reads on. Below this the wrap is
 # tighter than a sentence, and a hanging indent costs more than it gives.
 _REPORT_MIN_WIDTH = 24
+
+
+_TEACHING_PREFIXES = (
+    "教我", "教一下", "教教我", "讲解", "讲一遍", "演示一下", "演示给我看",
+    "告诉我怎么", "告诉我如何", "怎么", "如何", "teach me", "show me how",
+    "explain how",
+)
+
+
+def asks_to_be_taught(text: str | None) -> bool:
+    """A teaching question selects Guide instead of acting by accident.
+
+    The launcher's default Desktop-with-accessibility path always asks for
+    ``--live``, so this local check runs before that live intent is applied.
+    A direct request still chooses drive mode; an explicit ``--guide`` wins
+    for any wording.
+    """
+    words = " ".join((text or "").strip().lower().split())
+    if not words:
+        return False
+    words = words.lstrip("请 ")
+    return any(words.startswith(prefix) for prefix in _TEACHING_PREFIXES)
+
+
+def wants_to_hand_off(text: str | None) -> bool:
+    """Only an explicit "you do it" hands a guide answer over to action."""
+    answer = " ".join((text or "").strip().lower().split()).strip("。.!！")
+    return answer in {"你来", "你来操作", "你来做", "你来吧", "do it", "you do it"}
+
+
+def handoff_task_text(text: str | None) -> str:
+    """Turn a request for teaching into the action that it was about."""
+    original = (text or "").strip()
+    words = original
+    lowered = words.lower()
+    for prefix in sorted(_TEACHING_PREFIXES, key=len, reverse=True):
+        if lowered.startswith(prefix):
+            words = words[len(prefix):]
+            break
+    for phrase in ("不要真的点任何东西", "不要真的点击任何东西", "别真的点任何东西", "别真的点击任何东西"):
+        words = words.replace(phrase, "")
+    words = words.strip(" \t\n:：,，。.!！")
+    if not words:
+        words = original
+    return f"请直接操作完成：{words}"
 
 
 def report_width() -> int:
@@ -108,6 +154,8 @@ def _config_from_args(args) -> Config:
         raise SystemExit(str(exc)) from None
     if getattr(args, "exclude_app", None):
         cfg.exclude_bundle_ids = list(cfg.exclude_bundle_ids) + list(args.exclude_app)
+    if getattr(args, "privacy_window", None):
+        cfg.privacy_window = str(args.privacy_window)
     _apply_key_envs(cfg, getattr(args, "key_env", None))
     return cfg
 
@@ -153,6 +201,7 @@ def _key_vendor(spec: str) -> str | None:
         "realtime": "openai",
         "qwen": "dashscope",
         "qwen-omni": "dashscope",
+        "qwen-webrtc": "dashscope",
     }.get(vendor, vendor)
 
 
@@ -341,10 +390,20 @@ async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
     import httpx
 
     out = []
+    local_warmup = httpx.AsyncClient(timeout=0.5, trust_env=False, transport=transport)
+    try:
+        remote_c = httpx.AsyncClient(timeout=0.5, transport=transport)
+    except Exception:
+        # A shell can hand us a malformed NO_PROXY entry (for example a
+        # bracketed IPv6 loopback from a wrapped harness). httpx parses the
+        # environment in its constructor, so doctor used to die before it
+        # could even print the local-server section. Probing is best effort;
+        # fall back to a direct, environment-free client.
+        remote_c = httpx.AsyncClient(timeout=0.5, trust_env=False, transport=transport)
     # Loopback servers skip HTTP(S)_PROXY: a proxy cannot reach this Mac's localhost.
     async with (
-        httpx.AsyncClient(timeout=0.5, trust_env=False, transport=transport) as local_c,
-        httpx.AsyncClient(timeout=0.5, transport=transport) as remote_c,
+        local_warmup as local_c,
+        remote_c,
     ):
         for vendor in ("ollama", "lmstudio", "vllm"):
             try:
@@ -840,6 +899,18 @@ def cmd_doctor(args) -> int:
                 failed_pings.append(spec)
     point_line, point_fix = pointer_check(cfg)
     print_report(f"Pointer lane: {point_line}", rest="  ")
+    if sys.platform == "win32":
+        from .act.interrupt_win import probe_emergency_hotkey
+
+        hotkey_ok, hotkey_error = probe_emergency_hotkey()
+        if hotkey_ok:
+            print_report("Emergency hotkey Ctrl+Alt+Shift+Q: available", rest="  ")
+        else:
+            print_report(
+                f"Emergency hotkey Ctrl+Alt+Shift+Q: unavailable here ({hotkey_error}); "
+                "Esc twice still stops a task while Freefall is in front",
+                rest="  ",
+            )
     voice_line, voice_fix = voice_check(cfg)
     print_report(f"Voice (speech-to-text): {voice_line}", rest="  ")
     plan_line, plan_fix = chatgpt_plan_check(cfg)
@@ -911,14 +982,34 @@ async def _run_async(args, cfg: Config) -> int:
     from .tasks import TaskStore
     from .telemetry import Telemetry
 
-    live = bool(args.live)
+    explicit_guide = bool(getattr(args, "guide", False))
+    automatic_guide = (
+        not explicit_guide
+        and not getattr(args, "voice", False)
+        and not getattr(args, "voice_file", None)
+        and asks_to_be_taught(getattr(args, "text", None))
+    )
+    guide = explicit_guide or automatic_guide
+    if explicit_guide and args.live:
+        print("--guide never operates the computer; drop --live")
+        return 2
+    live = bool(args.live) and not guide
     clock = SessionClock()
     out = Printer(clock)
     tele = Telemetry(cfg.runs_dir, clock)
-    mode = "LIVE" if live else "dry-run (nothing is injected)"
+    mode = "GUIDE (shows, never acts)" if guide else ("LIVE" if live else "dry-run (nothing is injected)")
     out(f"freefall {__version__} | mode={mode} | session {tele.session_id}")
+    if automatic_guide:
+        out("teaching request detected: Guide mode only; nothing will be clicked or typed")
 
     provider = get_provider(cfg.provider, cfg)
+    escalation_provider = None
+    if cfg.escalation_provider.strip():
+        escalation_provider = get_provider(cfg.escalation_provider, cfg)
+        out(
+            f"planner escalation: {escalation_provider.name} "
+            f"(first turn={'on' if cfg.escalation_first else 'off'}, after {cfg.escalation_after} stalled turns)"
+        )
     for note in cfg.kept_local:
         out(f"note: {note}")
     decider_spec = cfg.decider
@@ -938,14 +1029,28 @@ async def _run_async(args, cfg: Config) -> int:
 
     try:
         display = pick_display(cfg.display)
-        backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
+        backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids, cfg.privacy_window)
     except Exception as exc:
         out(f"capture unavailable: {exc}")
         tele.close()
         return 2
     killswitch = KillSwitch()
-    exec_backend = make_input_backend(live)
-    executor = Executor(exec_backend, clock, killswitch, live=live)
+    exec_backend = make_input_backend(
+        live,
+        clipboard_type=cfg.clipboard_type,
+        clipboard_type_threshold=cfg.clipboard_type_threshold,
+    )
+    executor = Executor(exec_backend, clock, killswitch, live=live, action_pause_s=cfg.action_pause_s)
+    executor.privacy_window = cfg.privacy_window
+    executor.safety_checks = cfg.safety_checks
+    executor.background = bool(getattr(args, "background", False))
+    if sys.platform == "win32":
+        try:
+            from .act.windows_overlay import WindowsOverlay
+
+            executor.draw_renderer = WindowsOverlay()
+        except Exception as exc:
+            out(f"annotations unavailable: {exc}")
     call_soon = asyncio.get_running_loop().call_soon_threadsafe
 
     def capture_lost() -> None:
@@ -971,6 +1076,14 @@ async def _run_async(args, cfg: Config) -> int:
         f"capture: {backend.name} display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f} {unit} "
         f"@{display.scale:g}x, <= {cfg.max_edge} px, {cfg.fps:g} fps max, change-gated"
     )
+    if sys.platform == "win32":
+        try:
+            from .act.windows_focus import release_console
+
+            if release_console():
+                out("minimized the Freefall console; the previous window is now in front for the first frame")
+        except Exception:
+            pass
     capturer.start()
 
     gate = SafetyGate(
@@ -982,13 +1095,22 @@ async def _run_async(args, cfg: Config) -> int:
         live=live,
         confirmations=cfg.confirmations and not getattr(args, "no_confirm", False),
         fast_path=cfg.risk_fast_path,
+        safety_checks=cfg.safety_checks,
     )
     tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
     from .act.ax import element_chain
     from .act.focus import make_front_app
+    from .act.windows_uia import WindowsUIA
+
+    uia_table = WindowsUIA() if sys.platform == "win32" else None
+    if uia_table is not None:
+        executor.uia = uia_table
 
     brain = Brain(
         provider=provider,
+        escalation_provider=escalation_provider,
+        escalation_after=cfg.escalation_after,
+        escalation_first=cfg.escalation_first,
         decider=decider,
         ring=ring,
         executor=executor,
@@ -1000,6 +1122,7 @@ async def _run_async(args, cfg: Config) -> int:
         printer=out,
         cursor=cursor_position,
         ax_chain=None if sys.platform == "win32" else element_chain,
+        elements=uia_table,
         # Keyboard lines after a terminal confirmation go back to the target
         # app first (issue #236). Live only: dry-run never asks.
         front_app=make_front_app() if live else None,
@@ -1011,21 +1134,30 @@ async def _run_async(args, cfg: Config) -> int:
             app_response_timeout_s=cfg.app_response_timeout_s,
             coordinate_space=cfg.coordinate_space,
             language=cfg.stt_language,
+            custom_instructions=cfg.custom_instructions,
             dry_run=not live,
+            local_open=sys.platform == "win32",
+            draw_visible=executor.draw_renderer is not None,
+            som_overlay=cfg.som_overlay,
+            grounder_zoom=cfg.grounder_zoom,
+            continuous_watch=not getattr(args, "no_screen_watch", False),
             show_events=not args.quiet,
+            guide=guide,
         ),
     )
 
     monitor = None
     if not args.no_tap:
-        from .act.interrupt import UserInputMonitor
+        from .act.interrupt import EMERGENCY_HOTKEY_LABEL, UserInputMonitor
 
         loop = asyncio.get_running_loop()
         on_user_input = watch_user_input(brain, executor, loop)
         monitor = UserInputMonitor(
             killswitch,
             on_user_input=on_user_input if live else None,
-            on_kill=lambda: loop.call_soon_threadsafe(out, "KILL SWITCH: Esc x2, stopping"),
+            on_kill=lambda: loop.call_soon_threadsafe(
+                out, f"KILL SWITCH: {killswitch.reason or 'stopping'}"
+            ),
         ).start()
         brain.user_idle = monitor.idle_for
         if monitor.error:
@@ -1043,7 +1175,32 @@ async def _run_async(args, cfg: Config) -> int:
                 "input tap on: Esc twice within 1 s stops everything"
                 + ("; your input pauses the agent" if live else "")
             )
+            if monitor.hotkey_registered:
+                out(
+                    f"global emergency hotkey: {EMERGENCY_HOTKEY_LABEL} stops everything from any app"
+                )
+            elif monitor.hotkey_error:
+                out(
+                    f"warning: global emergency hotkey unavailable ({monitor.hotkey_error}); "
+                    "Esc twice still stops everything"
+                )
 
+    tray_proc = None
+    if getattr(args, "tray", False) and sys.platform == "win32":
+        try:
+            import subprocess
+
+            tray_proc = subprocess.Popen(
+                [sys.executable, "-I", "-B", "-m", "freefall.tray_win"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            out("tray: right-click the Freefall icon in the notification area to stop or close it")
+        except Exception as exc:
+            out(f"tray unavailable: {exc}")
+    request = None
     task_text = args.text
     voice_task = None
     try:
@@ -1091,9 +1248,22 @@ async def _run_async(args, cfg: Config) -> int:
         capturer.stop()
         if monitor:
             monitor.stop()
+        if tray_proc is not None:
+            try:
+                tray_proc.terminate()
+            except Exception:
+                pass
         if voice_task:
             voice_task.cancel()
         await aclose_all()
+        # A one-shot CLI run owns only the request it added. If it ended
+        # without reaching done, close it instead of leaving a queued task
+        # that would show up as unfinished in every later planner prompt.
+        # --keep-unfinished preserves the explicit-resume workflow.
+        if request is not None and not getattr(args, "keep_unfinished", False):
+            record = tasks.get(request.id)
+            if record is not None and record.status != "done":
+                tasks.abandon(request.id)
 
     if result.status == "unverified":
         out(
@@ -1120,6 +1290,15 @@ async def _run_async(args, cfg: Config) -> int:
     print(f"log: {tele.path}")
     tele.close()
     tasks.close()
+    if guide and executor.draw_renderer is not None and getattr(args, "guide_hold", 0) > 0:
+        # The WPF annotation layer starts lazily on the first draw.  A quick
+        # Guide turn can otherwise exit before Windows paints that first
+        # frame, making a correct draw look like a no-op.
+        out(f"annotations stay on screen for {args.guide_hold:g}s (Ctrl+C closes early)")
+        try:
+            await asyncio.sleep(args.guide_hold)
+        except asyncio.CancelledError:
+            pass
     ok = {"done", "asked", "max_turns"} | ({"unverified"} if not live else set())  # dry-run cannot verify
     return 0 if result.status in ok else 1
 
@@ -1131,6 +1310,7 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
     from .audio.stt import missing_key
     from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
     from .audio.early import early_enabled
+    from .audio.utterance import is_stop
 
     if split_spec(cfg.stt)[0] == "off":
         # public #1220: refuse before recording anything.
@@ -1152,15 +1332,48 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
         )
     first: asyncio.Future = asyncio.get_running_loop().create_future()
 
+    first_utterance_final = False
+
     def on_intent(text: str) -> None:
+        # Only the first utterance starts the task.  Later intents (a final
+        # transcript without a partial, or a new mid-task request) are handled
+        # by on_partial_intent/on_final so they cannot overwrite the task
+        # before it has even begun.
+        if first.done():
+            return
         out(f"voice intent: {text!r}")
         brain.task_from_partial = True
+        first.set_result(text)
+
+    def on_partial_intent(text: str) -> None:
+        # Fires before on_intent.  Before the first task exists it is that
+        # utterance's normal intent; afterwards it is a live correction.
         if not first.done():
-            first.set_result(text)
+            return
+        out(f"voice intent: {text!r}")
+        hear = getattr(brain, "hear_voice", None)
+        if hear is not None:
+            hear(text, partial=True)
 
     def on_final(text: str) -> None:
+        nonlocal first_utterance_final
         out(f"voice final: {text!r}")
-        brain.add_utterance(text)
+        hear = getattr(brain, "hear_voice", None)
+        if first_utterance_final and hear is not None:
+            # The task is already under way: interrupt and change course.
+            if is_stop(text):
+                # A whole utterance that only says stop ends the running task;
+                # the launcher's voice session then starts listening again.
+                out("voice stop")
+                brain.interrupt("voice stop")
+                killswitch = getattr(brain, "killswitch", None)
+                if killswitch is not None:
+                    killswitch.trigger("voice stop")
+                return
+            hear(text, partial=False)
+        else:
+            brain.add_utterance(text)
+            first_utterance_final = True
 
     pipe = VoicePipeline(
         stt,
@@ -1168,6 +1381,7 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
         partial_every_s=cfg.partial_every_s,
         on_intent=on_intent,
         on_final=on_final,
+        on_partial_intent=on_partial_intent,
         early=early_enabled(cfg),
     )
     source = wav_chunks(args.voice_file, realtime=True) if args.voice_file else mic_chunks()
@@ -1255,6 +1469,23 @@ def cmd_run(args) -> int:
     if not (args.voice or args.voice_file or (args.text or "").strip()):
         print("nothing to do: pass --text or --voice/--voice-file")
         return 2
+    if args.text and not (args.voice or args.voice_file or args.guide):
+        from .browser_research import asks_to_research, render_report, research
+
+        if asks_to_research(args.text):
+            if hasattr(sys.stdout, "reconfigure"):
+                try:
+                    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+                except Exception:
+                    pass
+            print(f"browser research mode (Chrome search, page reading, cited summary): {args.text}")
+            try:
+                result = research(args.text, limit=3, read=2)
+            except Exception as exc:
+                print(f"error: browser research failed: {exc}", file=sys.stderr)
+                return 2
+            print(render_report(result))
+            return 0
     if args.live:
         cfg.dry_run = False
         if not args.yes_live:
@@ -1274,14 +1505,51 @@ def cmd_run(args) -> int:
                 return 2
     from .safety.acting import AgentActing
 
+    automatic_guide = (
+        not args.guide
+        and not (args.voice or args.voice_file)
+        and asks_to_be_taught(args.text)
+    )
     try:
-        return asyncio.run(_run_async(args, cfg))
+        rc = asyncio.run(_run_async(args, cfg))
     except KeyboardInterrupt:
         print("\nstopped (Ctrl+C); held keys released")
         return 130
     except AgentActing as exc:
         print(f"refusing --live: {exc}", file=sys.stderr)
         return 2
+    if (
+        rc == 0
+        and automatic_guide
+        and args.live
+        and sys.stdin.isatty()
+    ):
+        # Guide never acts.  Only after the explanation is over, and only
+        # when the user explicitly says "你来", offer to do the same task.
+        from .safety.terminal import ask_line
+
+        print("\n要我实际来做吗？输入“你来”开始，直接回车只看讲解：")
+        try:
+            answer = ask_line("> ")
+        except (EOFError, OSError):
+            answer = ""
+        if not wants_to_hand_off(answer):
+            print("好的，只讲解，不操作。")
+            return rc
+        acted = copy.copy(args)
+        acted.guide = False
+        acted.text = handoff_task_text(args.text)
+        acted.yes_live = True
+        print(f"task: {acted.text}")
+        try:
+            return asyncio.run(_run_async(acted, cfg))
+        except KeyboardInterrupt:
+            print("\nstopped (Ctrl+C); held keys released")
+            return 130
+        except AgentActing as exc:
+            print(f"refusing --live: {exc}", file=sys.stderr)
+            return 2
+    return rc
 
 
 # ---------------------------------------------------------------------- replay
@@ -1351,6 +1619,79 @@ def cmd_replay(args) -> int:
     return 1 if incomplete else 0
 
 
+def cmd_history(args) -> int:
+    """Overview of recent recorded runs. `replay` still shows one in full."""
+    import json
+
+    from .history import collect_history, format_history
+
+    if args.limit < 1:
+        print("--limit must be at least 1", file=sys.stderr)
+        return 2
+    rows = collect_history(args.directory, args.limit)
+    if not rows:
+        print(f"no runs in {args.directory}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps([row.as_dict() for row in rows], ensure_ascii=False, indent=2))
+    else:
+        print(format_history(rows))
+    return 0
+
+
+def cmd_status(args) -> int:
+    """Read-only local status for scripts and a future settings/status panel."""
+    import json
+    import platform
+
+    cfg = _config_from_args(args)
+    brain_up = _port_open("127.0.0.1", 8765)
+    summary = {
+        "version": __version__,
+        "platform": sys.platform,
+        "python": platform.python_version(),
+        "brain_running": brain_up,
+        "config": {
+            "provider": cfg.provider,
+            "decider": cfg.decider,
+            "stt": cfg.stt,
+            "confirmations": cfg.confirmations,
+            "continuous_watch": not getattr(args, "no_screen_watch", False),
+            "action_pause_s": cfg.action_pause_s,
+        },
+        "data_dir": str(cfg.data_dir),
+    }
+    if args.json:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+    else:
+        print(f"Freefall {__version__} ({sys.platform}, Python {summary['python']})")
+        for key in ("provider", "decider", "stt", "confirmations", "continuous_watch", "action_pause_s"):
+            print(f"  {key}: {summary['config'][key]}")
+        print(f"  brain: {'running' if brain_up else 'not running'}")
+        print(f"  data: {cfg.data_dir}")
+    return 0
+
+
+def cmd_dashboard(args) -> int:
+    """Write a read-only local HTML snapshot of status and recent runs."""
+    from .dashboard import rows_from_history, snapshot, write_dashboard
+
+    if args.limit < 1:
+        print("--limit must be at least 1", file=sys.stderr)
+        return 2
+    cfg = _config_from_args(args)
+    runs = args.runs if args.runs else cfg.runs_dir
+    rows = rows_from_history(runs, args.limit)
+    out = Path(args.output).expanduser() if args.output else Path(cfg.data_dir) / "dashboard.html"
+    path = write_dashboard(out, snapshot(cfg, getattr(args, "no_screen_watch", False)), rows)
+    print(f"dashboard written to {path}")
+    if args.open:
+        import webbrowser
+
+        webbrowser.open(path.resolve().as_uri())
+    return 0
+
+
 # ----------------------------------------------------------------------- bench
 def cmd_bench(args) -> int:
     if args.target == "live" and sys.platform == "win32":
@@ -1371,7 +1712,7 @@ def cmd_bench(args) -> int:
     cfg = _config_from_args(args)
     try:
         display = pick_display(cfg.display)
-        backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
+        backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids, cfg.privacy_window)
     except Exception as exc:
         print(f"capture unavailable: {exc}", file=sys.stderr)
         return 2
@@ -1444,6 +1785,83 @@ class _ExactArgs(argparse.ArgumentParser):
         super().__init__(*args, **kwargs)
 
 
+_SETTINGS_GROUPS = (
+    ("model / voice", ("provider", "decider", "stt", "stt_language", "live_provider", "grounder", "reasoning_effort")),
+    ("speed / screen", ("max_edge", "fps", "jpeg_quality", "change_threshold", "heartbeat_s", "max_turns", "max_seconds", "frames_per_turn")),
+    ("safety", ("safety_checks", "confirmations", "risk_check", "risk_threshold", "risk_timeout_s", "risk_fast_path", "drive_allowed")),
+    ("storage", ("log_sessions", "app_notes", "data_dir", "runs_dir")),
+)
+
+
+def cmd_settings(args) -> int:
+    """Show the effective config or safely save one scalar setting."""
+    from .settings import EDITABLE, effective_settings, write_setting
+
+    if getattr(args, "settings_cmd", None) == "ui":
+        from .settings_web import serve_settings
+
+        try:
+            return serve_settings(args.config, args.port, open_browser=not args.no_open)
+        except (OSError, ValueError, ConfigError) as exc:
+            print(f"error: settings UI unavailable: {exc}", file=sys.stderr)
+            return 2
+    if getattr(args, "settings_cmd", None) == "set":
+        where = str(Path(args.config).expanduser()) if args.config else str(Path.home() / ".config" / "freefall" / "config.toml")
+        try:
+            value = write_setting(where, args.name, args.value)
+        except (ValueError, ConfigError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(f"saved {args.name} = {value!r} in {where}")
+        print("restart a running Freefall session (or the brain) to pick it up")
+        return 0
+    cfg, where = effective_settings(args.config)
+    if args.json:
+        print(json.dumps({"config_path": where, "effective": {k: getattr(cfg, k) for k in sorted(EDITABLE)}}, ensure_ascii=False, indent=2))
+        return 0
+    print(f"Settings in use (user config: {where})")
+    shown: set[str] = set()
+    for title, names in _SETTINGS_GROUPS:
+        print(f"\n{title}")
+        for name in names:
+            if name in EDITABLE:
+                print(f"  {name:24} {getattr(cfg, name)}")
+                shown.add(name)
+    rest = sorted(EDITABLE - shown)
+    if rest:
+        print("\nother")
+        for name in rest:
+            print(f"  {name:24} {getattr(cfg, name)}")
+    print("\nChange a scalar setting: freefall settings set NAME VALUE")
+    print("Per-app instructions: freefall notes list")
+    return 0
+
+
+def cmd_browse(args) -> int:
+    """Search with Chrome, read top pages, and write a cited research report."""
+    from .browser_research import render_report, research
+
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    try:
+        result = research(args.query, limit=args.limit, read=args.read)
+    except Exception as exc:
+        print(f"error: browser research failed: {exc}", file=sys.stderr)
+        return 2
+    report = render_report(result)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(report)
+    if args.output:
+        Path(args.output).expanduser().write_text(report, encoding="utf-8")
+        print(f"\nreport: {args.output}", file=sys.stderr)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = _ExactArgs(
         prog="freefall",
@@ -1462,7 +1880,15 @@ def build_parser() -> argparse.ArgumentParser:
         )
         sp.add_argument("--display", type=int, help="0 = display under cursor (default), N = Nth display")
         sp.add_argument(
-            "--exclude-app", action="append", metavar="BUNDLE_ID", help="hide an app from capture (macOS only)"
+            "--exclude-app",
+            action="append",
+            metavar="BUNDLE_ID | APP",
+            help="hide an app from capture (macOS bundle id; Windows exe stem or title)",
+        )
+        sp.add_argument(
+            "--privacy-window",
+            metavar="APP",
+            help="Windows: show only this app window (exe stem or title); black out everything else",
         )
         sp.add_argument("--capture-backend", default="auto", choices=["auto", "sck", "mss"])
 
@@ -1475,6 +1901,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     r.add_argument("--text", help="task text")
     r.add_argument("--voice", action="store_true", help="listen on the microphone")
+    r.add_argument("--guide", action="store_true", help="teach with visible annotations; never click or type")
+    r.add_argument(
+        "--guide-hold",
+        type=float,
+        default=8.0,
+        metavar="SECONDS",
+        help="keep Guide's annotations on screen this long after the answer (default 8; 0 disables)",
+    )
     r.add_argument("--voice-file", help="use a 16-bit WAV file as the microphone")
     r.add_argument(
         "--stt",
@@ -1490,6 +1924,21 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--fps", type=float)
     r.add_argument("--runs-dir")
     r.add_argument("--no-tap", action="store_true", help="disable the input monitor (dry-run only on Windows)")
+    r.add_argument(
+        "--no-screen-watch",
+        action="store_true",
+        help="disable the background screen-change watcher (live mode only)",
+    )
+    r.add_argument(
+        "--tray",
+        action="store_true",
+        help="Windows: show a notification-area icon with Stop now and Close tray while this run lasts",
+    )
+    r.add_argument(
+        "--keep-unfinished",
+        action="store_true",
+        help="leave a failed or stopped task queued for a later --text run to reactivate",
+    )
     r.add_argument(
         "--no-confirm", action="store_true", help="never ask before sending, deleting, paying or entering credentials"
     )
@@ -1516,6 +1965,26 @@ def build_parser() -> argparse.ArgumentParser:
     rp = sub.add_parser("replay", help="print a recorded run (JSONL) with its timing table")
     rp.add_argument("run", nargs="?", default="runs", help="run file or runs/ directory (latest)")
     rp.set_defaults(func=cmd_replay)
+
+    hi = sub.add_parser("history", help="list recent recorded runs: status, task, turns and duration")
+    hi.add_argument("directory", nargs="?", default="runs", help="runs/ directory (default: runs)")
+    hi.add_argument("-n", "--limit", type=int, default=10, help="how many recent runs to show (default 10)")
+    hi.add_argument("--json", action="store_true", help="machine-readable list of run summaries")
+    hi.set_defaults(func=cmd_history)
+
+    st = sub.add_parser("status", help="show current provider, safety settings and brain status")
+    st.add_argument("--config", help="TOML config path")
+    st.add_argument("--json", action="store_true", help="machine-readable status")
+    st.set_defaults(func=cmd_status)
+
+    di = sub.add_parser("dashboard", help="write a local read-only HTML status and recent-runs dashboard")
+    di.add_argument("--config", help="TOML config path")
+    di.add_argument("--runs", help="runs/ directory (default: configured runs_dir)")
+    di.add_argument("-n", "--limit", type=int, default=10, help="how many recent runs to include (default 10)")
+    di.add_argument("-o", "--output", help="HTML file to write (default: DATA_DIR/dashboard.html)")
+    di.add_argument("--open", action="store_true", help="open the written file in the default browser")
+    di.add_argument("--no-screen-watch", action="store_true", help="show the CLI default for screen watching as off")
+    di.set_defaults(func=cmd_dashboard)
 
     b = sub.add_parser("bench", help="measure capture and provider latency, or Live mode vs the planner (bench live)")
     common(b)
@@ -1593,6 +2062,83 @@ def build_parser() -> argparse.ArgumentParser:
     nr.add_argument("app")
     nsub.add_parser("clear", help="forget all notes for all apps")
     notes.set_defaults(func=cmd_notes)
+
+    st = sub.add_parser("settings", help="show settings in use or save one setting")
+    st.add_argument("--config", help="TOML config path")
+    st.add_argument("--json", action="store_true", help="print effective settings as JSON")
+    ssub = st.add_subparsers(dest="settings_cmd")
+    ssub.add_parser("show", help="show settings in use (the default)")
+    st_set = ssub.add_parser("set", help="save one scalar setting, e.g. freefall settings set confirmations true")
+    st_set.add_argument("name")
+    st_set.add_argument("value")
+    st_ui = ssub.add_parser("ui", help="open a local browser form for the scalar settings")
+    st_ui.add_argument("--port", type=int, default=8767, help="loopback port (default 8767)")
+    st_ui.add_argument("--no-open", action="store_true", help="print the URL instead of opening the browser")
+    st.set_defaults(func=cmd_settings)
+
+    br = sub.add_parser("browse", help="search Chrome, read top pages, and summarize a question")
+    common(br)
+    br.add_argument("query", help="question to research")
+    br.add_argument("--limit", type=int, default=3, help="search results to keep (default 3)")
+    br.add_argument("--read", type=int, default=2, help="top pages to read with Chrome (default 2)")
+    br.add_argument("--json", action="store_true", help="print structured results")
+    br.add_argument("--output", metavar="PATH", help="also write the Markdown report to PATH")
+    br.set_defaults(func=cmd_browse)
+
+    lv = sub.add_parser(
+        "live",
+        help="Windows: one always-on realtime voice + screen session (local Live; needs a live provider)",
+    )
+    common(lv)
+    lv.add_argument("--voice-file", help="test with this 16-bit WAV file as one microphone utterance")
+    lv.add_argument("--yes-live", action="store_true", help="skip the terminal live-mode confirmation")
+    lv.add_argument("--speak", action="store_true", help="let the model answer with audio too")
+    lv.add_argument(
+        "--tray",
+        action="store_true",
+        help="Windows: show a notification-area icon with Stop now while this Live session lasts",
+    )
+    lv.add_argument(
+        "--log",
+        action="store_true",
+        help="also write a local JSONL transcript and timing summary under --runs-dir",
+    )
+    lv.add_argument("--runs-dir", metavar="DIR", help="where live --log writes its local JSONL record")
+    lv.add_argument(
+        "--reply-timeout",
+        type=float,
+        default=60.0,
+        metavar="SECONDS",
+        help="with --voice-file: how long to wait for a complete spoken reply (default 60)",
+    )
+    lv.add_argument(
+        "--stop-file",
+        metavar="PATH",
+        help="stop this Live session when the named file appears (used by the desktop window)",
+    )
+    lv.add_argument(
+        "--input-jsonl",
+        metavar="PATH",
+        help="accept typed follow-up lines {\"text\": ...} from this JSONL file (never stdin)",
+    )
+    from .live_windows import cmd_live as _cmd_live
+
+    lv.set_defaults(func=_cmd_live)
+
+    ap = sub.add_parser(
+        "app",
+        aliases=["desktop"],
+        help="Windows: open the Freefall desktop window (Live voice, screen and confirmations)",
+    )
+    ap.add_argument("--config", help="TOML config path")
+    ap.add_argument("--port", type=int, default=0, help="loopback port (default: choose a free port)")
+    ap.add_argument(
+        "--no-window", action="store_true", help="do not open a browser window; keep the local UI server running"
+    )
+    ap.set_defaults(func=cmd_app)
+
+    tr = sub.add_parser("tray", help="Windows: keep a Freefall notification-area icon ready between tasks")
+    tr.set_defaults(func=cmd_tray)
     return p
 
 
@@ -1611,6 +2157,28 @@ def _running_apps() -> list[tuple[str, str]]:
         if shown and url is not None:
             out.append((str(url.lastPathComponent()), str(shown)))
     return out
+
+
+def cmd_tray(args) -> int:
+    """Keep the notification-area icon available even when no task is running."""
+    if sys.platform != "win32":
+        print("the tray icon is available on Windows only", file=sys.stderr)
+        return 2
+    from .tray_win import _run
+
+    print("tray: Freefall is ready; right-click the icon to start Live or close it", flush=True)
+    return _run(idle=True)
+
+
+def cmd_app(args) -> int:
+    """Open the standalone Freefall desktop window (no terminal required)."""
+    from .desktop import serve_desktop
+
+    try:
+        return serve_desktop(args.config, args.port, open_window=not args.no_window)
+    except (OSError, ValueError, ConfigError) as exc:
+        print(f"error: desktop window unavailable: {exc}", file=sys.stderr)
+        return 2
 
 
 def cmd_notes(args) -> int:
