@@ -35,6 +35,10 @@
 > right-click menu to stop immediately or exit. Set `summon_hotkey = ""` in
 > the config to disable the global shortcut; if the shortcut is already owned
 > by another app, the tray keeps working and a warning is logged.
+> A **模型选择** panel in the window selects the Live video/voice model, the
+> task planner/actor model, and an optional model for prolonged-stall retries.
+> Choices save immediately to the same config after validation and apply on
+> the next conversation; the picker is disabled while a conversation is active.
 > After a successful action it briefly waits for a newer changed screen frame
 > before continuing, so the next model turn has feedback from that action.
 > It also watches the screen for an unexpected change, renders model draw

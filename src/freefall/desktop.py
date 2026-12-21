@@ -31,6 +31,59 @@ CONFIRM_SECONDS = 60.0
 _PROMPT_SUFFIX = "[y/N] "
 _ACTIVE = {"starting", "live", "stopping"}
 
+# The picker is deliberately curated instead of scraping a live catalogue on
+# every page load: changing the brain's model must stay quick and must work
+# offline.  A value already in the user's config is added by the page even if
+# it is not in this list, so hand-written/custom provider specs stay editable.
+MODEL_CHOICES: dict[str, list[dict[str, str]]] = {
+    "live_provider": [
+        {
+            "value": "qwen-webrtc:qwen3.8-omni-flash-realtime",
+            "label": "Qwen3.8-Omni-Flash · 实时视频",
+            "hint": "WebRTC 连续画面 + 语音（推荐）",
+        },
+        {
+            "value": "qwen:qwen3.8-omni-flash-realtime",
+            "label": "Qwen3.8-Omni-Flash · 实时语音",
+            "hint": "WebSocket；屏幕变化时发送截图",
+        },
+    ],
+    "provider": [
+        {
+            "value": "openai-compatible:qwen3.8-flash",
+            "label": "Qwen3.8-Flash",
+            "hint": "反应快，适合日常操作",
+        },
+        {
+            "value": "openai-compatible:qwen3.8-max-0902",
+            "label": "Qwen3.8-Max",
+            "hint": "更聪明，适合复杂任务",
+        },
+        {
+            "value": "openai-compatible:qwen4-max",
+            "label": "Qwen4-Max",
+            "hint": "新一代旗舰，较慢",
+        },
+    ],
+    "escalation_provider": [
+        {
+            "value": "",
+            "label": "不自动升级",
+            "hint": "始终使用上面的任务模型",
+        },
+        {
+            "value": "openai-compatible:qwen3.8-max-0902",
+            "label": "Qwen3.8-Max",
+            "hint": "任务连续卡住时自动换用强模型",
+        },
+        {
+            "value": "openai-compatible:qwen4-max",
+            "label": "Qwen4-Max",
+            "hint": "任务连续卡住时升级到旗舰模型",
+        },
+    ],
+}
+
 
 def _config_summary(config_path: str | None) -> tuple[dict[str, Any], str]:
     """Only non-secret display fields; never return key names or values."""
@@ -40,6 +93,7 @@ def _config_summary(config_path: str | None) -> tuple[dict[str, Any], str]:
     return {
         "provider": str(cfg.provider),
         "live_provider": str(cfg.live_provider),
+        "escalation_provider": str(cfg.escalation_provider),
         "stt": str(cfg.stt),
         "confirmations": bool(cfg.confirmations),
         "safety_checks": bool(cfg.safety_checks),
@@ -190,6 +244,7 @@ class DesktopController:
                 "transcript": [dict(m) for m in self._transcript],
                 "confirm": confirm,
                 "config": dict(self._config),
+                "model_choices": MODEL_CHOICES,
                 "config_path": self._config_path_shown,
                 "config_error": self._config_error,
                 "logged": self._logged,
@@ -322,6 +377,46 @@ class DesktopController:
                 return True, ""
             except Exception as exc:
                 return False, f"保存安全开关失败：{exc}"
+
+    def set_model(self, field: str, value: str) -> tuple[bool, str]:
+        """Persist a model choice without handing arbitrary text to the UI."""
+        allowed_fields = ("live_provider", "provider", "escalation_provider")
+        field = str(field or "")
+        value = str(value or "").strip()
+        if field not in allowed_fields:
+            return False, "不支持这个模型设置。"
+        if not value and field != "escalation_provider":
+            return False, "请选择一个模型。"
+        if len(value) > 240 or any(ord(ch) < 32 for ch in value):
+            return False, "模型名称无效。"
+        with self._lock:
+            if self._phase in _ACTIVE:
+                return False, "请先停止当前会话，再切换模型。"
+            try:
+                if value:
+                    from .config import split_spec
+                    vendor, model = split_spec(value)
+                    if field == "live_provider":
+                        from .live import LIVE_VENDORS as vendors
+                    else:
+                        from .providers import VENDORS as vendors
+                    if vendor not in vendors:
+                        return False, f"不支持的模型供应商：{vendor or '空'}"
+                    if not model:
+                        return False, "模型名不能为空。"
+                target = self.config_path or str(Path.home() / ".config" / "freefall" / "config.toml")
+                from .settings import write_setting
+
+                write_setting(target, field, value)
+                self._config, self._config_path_shown = _config_summary(self.config_path)
+                self._config_error = ""
+                if self._phase == "error":
+                    self._phase = "idle"
+                self._error = ""
+                self._status = "模型已保存，下次开始对话时生效。"
+                return True, ""
+            except Exception as exc:
+                return False, f"保存模型失败：{exc}"
 
     def answer_confirm(self, allow: bool) -> tuple[bool, str]:
         with self._lock:
@@ -772,6 +867,8 @@ class _Handler(BaseHTTPRequestHandler):
             ok, error = ctrl.answer_confirm(bool(data.get("allow")))
         elif path == "/api/safety":
             ok, error = ctrl.set_safety(bool(data.get("enabled")))
+        elif path == "/api/model":
+            ok, error = ctrl.set_model(str(data.get("field") or ""), str(data.get("value") or ""))
         elif path == "/api/stop":
             ok, error = ctrl.stop()
         elif path == "/api/clear":
@@ -964,8 +1061,15 @@ button.secondary{border:1px solid #38516f;border-radius:11px;padding:11px 20px;c
 .cardbtns{display:flex;gap:11px;margin-top:19px}.allow{border:0;border-radius:10px;background:#2f9b74;color:#fff;font-weight:700;padding:11px 21px;cursor:pointer;font-size:15px}.deny{border:1px solid #4f5a6b;border-radius:10px;background:#222b39;color:#d8e1ec;font-weight:600;padding:11px 20px;cursor:pointer;font-size:15px}.allow:disabled,.deny:disabled{opacity:.5}.count{color:#a6b6cb;font-size:13px;margin-left:auto;align-self:center}
 .modes{display:flex;gap:8px;flex-wrap:wrap;margin:17px 0 4px}.mode{border:1px solid #2e425c;border-radius:9px;padding:7px 10px;background:#111c2b;color:var(--muted);font-size:12.5px;cursor:pointer}.mode.on{border-color:#4b91f7;background:#1b3150;color:#eaf3ff}.mode input{display:none}
 .scope{display:flex;gap:8px;align-items:center;padding:12px 22px 0;color:var(--muted);font-size:12.5px}.scope select{max-width:260px;background:#172233;color:var(--text);border:1px solid #344861;border-radius:7px;padding:5px 8px}
+.modelpanel{margin-top:16px;border:1px solid #294464;border-radius:16px;background:linear-gradient(135deg,#12243a,#111a28);box-shadow:0 16px 38px #00000022;overflow:hidden}
+.modelhead{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;padding:14px 22px 0}.modelhead .eyebrow{color:#9ac9ff}.modelhead h3{font-size:14px;margin:0}.modelhead .mini{font-size:12px;color:var(--muted)}
+.modelgrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:11px;padding:11px 22px 16px}
+.modelfield{display:flex;flex-direction:column;gap:4px;min-width:0;font-size:11.5px;color:#8fa8c3;letter-spacing:.02em}
+.modelfield select{width:100%;min-width:0;background:#0d1b2a;color:#deebfb;border:1px solid #365677;border-radius:8px;padding:7px 8px;font:13px "Segoe UI",sans-serif;cursor:pointer}
+.modelfield select:hover:not(:disabled){border-color:#5796df}.modelfield select:disabled{opacity:.55;cursor:not-allowed}
+.modelfield .mhint{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:16px;color:#7f97b0}
 .composer{display:flex;gap:8px;padding:0 22px 18px}.composer input{flex:1;min-width:0;border:1px solid #344861;border-radius:9px;padding:10px 12px;background:#0e1826;color:var(--text);font:inherit}.composer button{padding:9px 15px;font-size:13px}
-@media(max-width:760px){.shell{grid-template-columns:1fr}.rail{border-right:0;border-bottom:1px solid var(--line);padding:18px 22px;gap:12px}.steps,.hintbox,.shortcuts{display:none}.main{padding:22px 18px}.top{gap:10px}h2#statusTitle{font-size:24px}.timer{display:none}.transcript{max-height:46vh}}
+@media(max-width:760px){.shell{grid-template-columns:1fr}.rail{border-right:0;border-bottom:1px solid var(--line);padding:18px 22px;gap:12px}.steps,.hintbox,.shortcuts{display:none}.main{padding:22px 18px}.top{gap:10px}h2#statusTitle{font-size:24px}.timer{display:none}.transcript{max-height:46vh}.modelgrid{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -992,6 +1096,14 @@ button.secondary{border:1px solid #38516f;border-radius:11px;padding:11px 20px;c
       <label class="mode"><input type="radio" name="mode" value="guide">屏幕画框教学</label>
       <label class="mode"><input type="radio" name="mode" value="dry-run">仅规划预演</label>
     </div>
+    <section class="modelpanel" aria-labelledby="modelTitle">
+      <div class="modelhead"><span class="eyebrow">MODEL</span><h3 id="modelTitle">模型选择</h3><span class="mini">选好立即保存 · 下次开始对话时生效 · 对话中不能切换</span></div>
+      <div class="modelgrid">
+        <label class="modelfield" for="liveModelPick">实时视频 / 语音<select id="liveModelPick" class="modelpick" data-field="live_provider" aria-label="实时模型"></select><span class="mhint" id="liveModelHint"></span></label>
+        <label class="modelfield" for="taskModelPick">任务规划 / 自动操作<select id="taskModelPick" class="modelpick" data-field="provider" aria-label="任务规划模型"></select><span class="mhint" id="taskModelHint"></span></label>
+        <label class="modelfield" for="escalationModelPick">连续卡住时自动升级<select id="escalationModelPick" class="modelpick" data-field="escalation_provider" aria-label="难题升级模型"></select><span class="mhint" id="escalationModelHint"></span></label>
+      </div>
+    </section>
     <section class="panel" aria-label="开始实时对话">
       <div class="scope"><label for="privacy">操作窗口</label><select id="privacy"><option value="">整个屏幕</option></select></div>
       <div class="consent" id="consentBox">
@@ -1038,6 +1150,23 @@ async function api(path, opts={}){
  return data;
 }
 function showError(text){$('errorBox').textContent=text||'';$('errorBox').classList.toggle('on',!!text)}
+const MODEL_FIELDS=[['liveModelPick','live_provider','liveModelHint'],['taskModelPick','provider','taskModelHint'],['escalationModelPick','escalation_provider','escalationModelHint']];
+function fillModelPicker(s){
+ const active=['starting','live','stopping'].includes(s.phase);
+ for(const [id,field,hintId] of MODEL_FIELDS){
+  const sel=$(id), hint=$(hintId), rows=(s.model_choices&&s.model_choices[field])||[], cur=(s.config&&s.config[field])||'';
+  const sig=JSON.stringify(rows);
+  if(sel.dataset.sig!==sig){
+   sel.innerHTML='';
+   for(const row of rows){const o=document.createElement('option');o.value=row.value;o.textContent=row.label||row.value||'不自动升级';o.title=row.hint||'';sel.append(o)}
+   sel.dataset.sig=sig;
+  }
+  if(![...sel.options].some(o=>o.value===cur)){const o=document.createElement('option');o.value=cur;o.textContent=cur||'不自动升级';sel.append(o)}
+  sel.value=cur; sel.disabled=active;
+  const row=rows.find(r=>r.value===cur);
+  hint.textContent=row?(row.hint||''):'当前配置（自定义）';
+ }
+}
 function render(s){
  latest=s;
  document.body.className='phase-'+(s.phase||'idle');
@@ -1050,6 +1179,7 @@ function render(s){
  $('liveProvider').textContent=s.config.live_provider?('('+s.config.live_provider+')'):'';
  $('cfg').textContent=s.config.live_provider||'未配置';
  const active=['starting','live','stopping'].includes(s.phase);
+ fillModelPicker(s);
  $('start').disabled=active||!!s.config_error;
  $('stop').disabled=!active;
  $('consent').disabled=active;
@@ -1124,9 +1254,12 @@ $('sendTask').addEventListener('click',async()=>{
 });
 $('stop').addEventListener('click',async()=>{try{await api('/api/stop',{method:'POST',body:{}})}catch(e){showError(e.message)}refresh(true)});
 $('noSafety').addEventListener('change',async()=>{const unrestricted=$('noSafety').checked;try{await api('/api/safety',{method:'POST',body:{enabled:!unrestricted}});showError('')}catch(e){showError(e.message)}refresh(true)});
+document.querySelectorAll('.modelpick').forEach(sel=>sel.addEventListener('change',async()=>{
+ try{const data=await api('/api/model',{method:'POST',body:{field:sel.dataset.field,value:sel.value}});showError('');if(data.state)render(data.state)}catch(e){showError(e.message);refresh(true)}
+}));
 $('allow').addEventListener('click',async()=>{ $('allow').disabled=true;$('deny').disabled=true;try{await api('/api/confirm',{method:'POST',body:{allow:true}})}catch(e){showError(e.message)}refresh(true)});
 $('deny').addEventListener('click',async()=>{ $('allow').disabled=true;$('deny').disabled=true;try{await api('/api/confirm',{method:'POST',body:{allow:false}})}catch(e){showError(e.message)}refresh(true)});
-window.addEventListener('focus',()=>{setTimeout(()=>{const t=$('taskText');if(t&&!t.disabled)t.focus()},80)});
+window.addEventListener('focus',()=>{if(window.innerWidth>=760)setTimeout(()=>{const t=$('taskText');if(t&&!t.disabled)t.focus()},80)});
 setInterval(refresh,400);
 refresh(true);
 updateMode();

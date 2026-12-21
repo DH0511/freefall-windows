@@ -208,6 +208,11 @@ These are in the local 0.3.1 fork, not upstream Windows behaviour:
   stop file (with a bounded terminate fallback). `--no-window --port N` serves
   the UI without opening the browser. The desktop window is local HTML in a
   dedicated Chromium profile, not a native Skydive-style companion window.
+  Its **模型选择** panel offers the Live video/voice model, the task
+  planner/actor model, and an optional prolonged-stall escalation model.
+  Choosing a value saves it to the config only after validation; changes take
+  effect on the next conversation, and the picker is locked while one is
+  active. Existing custom model values stay selectable in the same panel.
 - **Built-in browser research.**  `freefall browse "question"` uses installed
   Chrome headlessly, Bing's RSS search, page text extraction and the
   configured model to produce a cited Markdown report (`--json --output PATH`

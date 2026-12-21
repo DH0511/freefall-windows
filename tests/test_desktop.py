@@ -339,3 +339,81 @@ def test_desktop_consent_is_prechecked_and_safety_toggle_persists_to_config(tmp_
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_desktop_model_picker_markup_and_choices_are_exposed(tmp_path):
+    from freefall.desktop import render_desktop_page
+
+    page = render_desktop_page("tok123")
+    assert 'id="liveModelPick"' in page
+    assert 'id="taskModelPick"' in page
+    assert 'id="escalationModelPick"' in page
+    assert 'class="modelpanel"' in page and "模型选择" in page
+    assert "fillModelPicker" in page and "/api/model" in page
+
+    ctrl = DesktopController(str(_config(tmp_path)))
+    state = ctrl.snapshot()
+    assert state["config"]["live_provider"] == "fake:live"
+    assert state["model_choices"]["live_provider"][0]["value"].startswith("qwen-webrtc:")
+    assert any(
+        row["value"] == "openai-compatible:qwen3.8-max-0902"
+        for row in state["model_choices"]["provider"]
+    )
+    assert state["model_choices"]["escalation_provider"][0]["value"] == ""
+
+
+def test_desktop_model_change_persists_through_api_and_is_validated(tmp_path):
+    from freefall.config import load_config
+
+    cfg_path = _config(tmp_path)
+    ctrl = DesktopController(str(cfg_path))
+    server = make_desktop_server(ctrl, port=0)
+    thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+
+    def post(body):
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        try:
+            conn.request(
+                "POST",
+                "/api/model",
+                json.dumps(body).encode(),
+                {"X-Freefall-Token": server.token, "Content-Type": "application/json"},
+            )
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
+    try:
+        status, body = post(
+            {"field": "provider", "value": "openai-compatible:qwen3.8-max-0902"}
+        )
+        assert status == 200
+        assert body["state"]["config"]["provider"] == "openai-compatible:qwen3.8-max-0902"
+        reloaded = load_config(cfg_path)
+        assert reloaded.provider == "openai-compatible:qwen3.8-max-0902"
+
+        status, body = post(
+            {"field": "live_provider", "value": "qwen-webrtc:qwen3.8-omni-flash-realtime"}
+        )
+        assert status == 200
+        assert load_config(cfg_path).live_provider == "qwen-webrtc:qwen3.8-omni-flash-realtime"
+
+        status, body = post(
+            {"field": "escalation_provider", "value": "openai-compatible:qwen3.8-max-0902"}
+        )
+        assert status == 200 and load_config(cfg_path).escalation_provider.endswith("qwen3.8-max-0902")
+
+        status, body = post({"field": "escalation_provider", "value": ""})
+        assert status == 200 and load_config(cfg_path).escalation_provider == ""
+
+        status, body = post({"field": "provider", "value": "not-a-vendor:foo"})
+        assert status == 400 and "供应商" in body["error"]
+        assert load_config(cfg_path).provider == "openai-compatible:qwen3.8-max-0902"
+
+        ctrl._phase = "live"
+        assert ctrl.set_model("provider", "openai-compatible:qwen3.8-flash")[0] is False
+    finally:
+        server.shutdown()
+        server.server_close()
