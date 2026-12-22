@@ -1,5 +1,7 @@
 # Freefall for Windows
 
+> 15 秒演示、Windows 桌面窗口截图以及和上游 Freefall 的差异见[仓库主页 README](../../README.md)。
+
 The Windows client: the shared Rust core (`../core`) plus real Windows
 backends. One binary, `freefall-windows`, talks to the brain over the loopback
 WebSocket like the macOS app does.

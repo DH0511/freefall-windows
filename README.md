@@ -1,71 +1,67 @@
 # Freefall Windows
 
-**Windows 上的桌面 AI 助手：看得见屏幕、听得懂语音，也能在确认之后操作应用。**
+**A Windows-first desktop AI agent: it sees your screen, listens in real time, and asks before it acts.**
 
-![Freefall 桌面待命界面](docs/windows-desktop.png)
+**Windows 桌面 AI 助手：实时看屏、语音对话，经你同意后操作应用。**
 
-> 这是 DH0511 维护的 **Freefall Windows 定制版**。它基于 MIT 许可的
-> [Freefall 上游项目](https://github.com/walidboulanouar/freefall) 继续开发，
-> 不是上游官方发布，也不是 OpenAI 或 Skydive 的产品。这个页面是该 Windows
-> 分支自己的说明；上游项目的版权和许可信息保留在 `LICENSE` 与提交历史中。
+[![Windows 10/11 x64](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?logo=windows11&logoColor=white)](https://github.com/DH0511/freefall-windows/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-22c55e)](LICENSE)
+[![Release](https://img.shields.io/badge/release-v0.3.1-3b82f6)](https://github.com/DH0511/freefall-windows/releases/tag/v0.3.1)
+[![Qwen WebRTC](https://img.shields.io/badge/Qwen-Omni%20Realtime%20WebRTC-8b5cf6)](clients/windows/README.md)
 
-## 这个分支做了什么
+![15 秒看懂 Freefall Windows](docs/demo.gif)
 
-- **一个不用开终端的 Windows 桌面窗口。** 从开始菜单打开 **Freefall 桌面**，
-  在同一个窗口里选择屏幕窗口、确认数据发送、开始/停止实时对话、处理权限确认。
-- **实时语音 + 屏幕对话。** 桥接 Qwen Omni Realtime 的 WebRTC 音视频通道，
-  屏幕画面通过视频轨持续送进模型，不是“说完一句才截一次图”；也可以直接输入
-  文字继续对话。
-- **面向 Windows 的实际操作能力。** 进程内 UI Automation 读取前台应用的控件，
-  使用原生 Invoke / Toggle / Value 模式操作；必要时回退到带 DPI 坐标映射的
-  鼠标和键盘。包含中文控件匹配、截图编号定位、画框/箭头教学图层、长文本
-  剪贴板输入以及 UIPI 提权窗口提示。
-- **把安全和接管放在明面上。** 发送屏幕和麦克风前要同意；有风险的操作有逐步
-  确认；连续两次 `Esc` 或 `Ctrl+Alt+Shift+Q` 可以紧急停止。桌面端也提供
-  一键“免确认直跑”开关，但打开后会跳过安全确认，请只在了解风险时使用。
-- **模型与密钥在界面里管理。** 可以分别选实时语音模型、任务规划/操作模型和
-  连续卡住时的升级模型；DashScope、DeepSeek、Gemini、OpenAI 的 API Key 可在
-  桌面端填写，使用 Windows DPAPI 保存在当前用户的本地目录，界面只显示是否已
-  配置和掩码，不会回显明文。
+<sub>15 秒演示：选模型和密钥 → 操作前确认 → 真实语音会话完成计算 → 和上游的差异。由本版本实际运行截图编排而成，不是界面特效。</sub>
 
-上面这些是此分支在 Windows 端新增或重写的部分。Freefall 的基础 agent 架构、
-共享协议、原有 macOS/Linux 代码和早期文档来自上游项目，不应当被当作本仓库
-作者的原创工作。
+## 如果你只有 30 秒
+
+- **不用先学命令行。** 从开始菜单打开 **Freefall 桌面**：选模型、填 API Key、勾选同意、开始实时对话，再到确认弹窗，都在同一扇窗口里。
+- **不是“一问一答截张图”。** 它把麦克风声音和最新屏幕画面送进 Qwen Omni Realtime 的 WebRTC 会话；真的跑过 Windows 计算器、记事本输入和原生控件操作。
+- **有风险的一步会先停下来。** 操作前可以确认“允许一次”或拒绝；两次 `Esc` 或 `Ctrl+Alt+Shift+Q` 可急停。也提供一键“免确认直跑”开关——打开会跳过安全确认，请只在了解风险时使用。
+- **不是把上游改个名。** 这是 MIT 许可的 [Freefall 上游项目](https://github.com/walidboulanouar/freefall) 的 Windows 分支：基础 agent 架构和早期 Windows 客户端来自上游；本分支把 Windows 桌面窗口、Qwen 实时音视频链路、UIA 操控、模型/密钥管理和确认体验补成一套能装、能开、能用的东西。
+- **不吹“完整替代 Skydive”。** 查看下面的能力边界，再决定要不要下载。
+
+## 和上游 Freefall 有什么不同
+
+说清楚：**上游本身已经有跨平台的声音 + 屏幕 agent、多模型支持和很好的基础能力**；这个仓库不是从零重写。下面的表仅是本分支相对接手时上游 Windows 预览版的**工作重心差异**（上游也在持续更新，请以两边仓库的最新状态为准）。
+
+| 维度 | 上游 Freefall | 本分支：Freefall Windows |
+| --- | --- | --- |
+| 主要入口 | macOS 原生应用为主，Windows/Linux 是 preview | Windows 10/11 x64 的桌面窗口，开始菜单 **Freefall 桌面**；也可用 `freefall app` 或 CLI |
+| 实时链路 | 跨平台的声音和屏幕流式 agent，可接多种模型 | 在 Windows 端接通 **Qwen Omni Realtime WebRTC**：音频轨 + 屏幕视频轨 + 文字补充；实测“打开计算器，计算 7 加 8”得到 `15` |
+| Windows 操作 | Rust 核心与 UI Automation 基础能力 | Python 侧重做前台 UIA：**原生 Invoke / Toggle / Value 模式**、失效控件再匹配、DPI 坐标映射、中文控件匹配、屏上画框/箭头教学、UIPI 提示 |
+| 模型安排 | 多供应商、模型可配置 | **界面里直接选**实时模型、任务模型和“连续卡住时自动升级”模型；日常默认用 Qwen Flash，避免每次都上最贵的一档 |
+| 密钥与账号 | 上游的权限与隐私设计 | **Windows DPAPI** 本机加密保存 API Key；窗口内只显示已配置/未配置；发送屏幕和声音前显式同意 |
+| 安全及接管 | 上游自己的许可与确认模型 | 敏感操作逐次确认（允许一次 / 拒绝）、静音等待不会打断 Qwen、两次 `Esc` / 全局急停、可选的免确认直跑开关（明确标注风险） |
+| 来源与许可 | MIT，原项目 | **MIT 派生分支**；保留上游版权声明和 commit 历史，新增修改与截图同样按 MIT 提供 |
+
+这张表想回答的是**“为什么要另开一个仓库”**：如果你要 macOS 主线或上游的最新跨平台能力，请直接用上游；如果你要在 Windows 上从开始菜单打开、接 Qwen 实时音视频、并需要对每一步操作有可见确认，这个分支就是为这件事做的。
 
 ## 快速开始
 
-1. 在 [Releases](https://github.com/DH0511/freefall-windows/releases) 下载
-   `Freefall-0.3.1-x64.msi` 并安装。
-2. 从开始菜单启动 **Freefall 桌面**。也可以打开终端运行 `freefall app`。
-3. 在 **API 密钥** 区域填入要使用的模型服务密钥并点“保存 API 密钥”。
-   密钥填保存在本机当前 Windows 账户下（DPAPI 保护），不会写进源码或仓库。
-4. 勾选“允许把屏幕画面和麦克风声音发送给已配置的实时模型”，点
-   **开始实时对话**，然后直接说话；也可以把鼠标/键盘拿回来接管操作。
+1. 在 [Releases](https://github.com/DH0511/freefall-windows/releases) 下载 [`Freefall-0.3.1-x64.msi`](https://github.com/DH0511/freefall-windows/releases/download/v0.3.1/Freefall-0.3.1-x64.msi) 并安装。
+2. 从开始菜单启动 **Freefall 桌面**（也可以打开终端运行 `freefall app`）。
+3. 在 **API 密钥** 区域填入要用的模型服务密钥并点“保存 API 密钥”。密钥只保存在当前 Windows 用户的本地目录里，由 DPAPI 加密，不会写进源码或仓库。
+4. 勾选“允许把屏幕画面和麦克风声音发送给已配置的实时模型”，点 **开始实时对话**，然后直接说话；也可以把鼠标和键盘拿回来自己接管。
 
-安装包需要 Windows 10/11 x64。它是未签名的本地自建 MSI，Windows SmartScreen
-可能提示来源未知；请只从上面的 Releases 链接下载。当前安装包的 SHA-256 是
-`C54620EEE5E53DE1169C137B694A70FD521AC9A2A00230AF4B36A78D89F980FB`。
+安装包需要 **Windows 10/11 x64**。它是未签名的本地自建 MSI，Windows SmartScreen 可能提示来源未知；请只从上面的 Releases 链接下载。当前安装包大小 **74,316,052 字节**，SHA-256：
 
-## 模型和网络
+```text
+C54620EEE5E53DE1169C137B694A70FD521AC9A2A00230AF4B36A78D89F980FB
+```
+
+## 模型、费用和隐私
 
 - 实时音视频默认使用 `qwen-webrtc:qwen3.8-omni-flash-realtime`。
-- 任务规划默认使用 `qwen3.8-flash`；可以在界面里选择更慢但更强的模型作为
-  长时间卡住时的升级模型。
-- 屏幕截图和麦克风声音会发给你配置的云端模型服务，以完成识别、规划或实时
-  对话；使用这些服务可能产生费用。没有确认前不会开始共享；不填写 API Key
-  时，相关功能不会工作。
-- 对话日志默认关闭，可以在桌面窗口里显式勾选保存 JSON 记录。日志可能包含
-  你说话的文字、屏幕文字摘要和操作记录，请不要公开分享这些文件。
+- 任务规划默认使用 `qwen3.8-flash`；可以在界面里选择更强的模型作为长时间卡住时的升级模型。
+- 屏幕截图和麦克风声音会发给你配置的云端模型服务，以完成识别、规划或实时对话；使用这些服务可能产生费用。没有确认前不会开始共享；不填 API Key 时，相关功能不会工作。
+- 对话日志默认关闭，可以在桌面窗口里显式勾选保存 JSON 记录。日志可能包含你说话的文字、屏幕文字摘要和操作记录，请不要公开分享这些文件。
 
 ## 现在能做到什么、还差什么
 
-已经用真实 Windows 任务验证过：语音唤醒、Qwen WebRTC 实时屏幕和语音、原生
-UIA 点击、计算器操作、记事本输入、标注图层、重启安装包和从开始菜单启动。
+已经用真实 Windows 任务验证过：Qwen WebRTC 实时屏幕和语音、计算器操作、记事本输入、原生 UIA 点击、画框提示、截图编号定位、重启安装包和从开始菜单启动。
 
-当前实时视频发送的是“最新一帧”的画面，帧率受变化检测和采样上限限制，**不是
-60 fps 的桌面直播**；语音识别和视觉判断仍可能出错，所以保留了确认和紧急
-停止。它不是 OSWorld 之类基准上的商业产品级完整替代品。详细的功能边界与
-实现记录见 [`clients/windows/README.md`](clients/windows/README.md)。
+**限制也要说清楚：** 当前视频轨发的是“最新一帧”的屏幕画面，帧率受变化检测和采样上限限制，并不是 60 fps 的桌面直播；语音识别和视觉判断仍可能出错，所以保留了确认和紧急停止。它不是 OSWorld 之类基准上的商业产品级完整替代品。更细的功能边界、打包和验证记录见 [`clients/windows/README.md`](clients/windows/README.md)。
 
 ## 从源码运行
 
@@ -78,24 +74,35 @@ pip install -e .
 freefall app
 ```
 
-打包 MSI 需要 Rust 客户端工具链、WiX 5 和 Windows 构建环境，完整说明见
-[`clients/windows/README.md`](clients/windows/README.md) 的 Packaging 一节：
+打包 MSI 还需要 Rust 客户端工具链、WiX 5 和 Windows 构建环境；完整说明见 [`clients/windows/README.md`](clients/windows/README.md) 的 Packaging 一节：
 
 ```powershell
 pwsh clients/windows/packaging/build-msi.ps1 -HostPython python
 ```
 
-测试入口可按功能运行 `pytest tests/test_desktop.py tests/test_api_keys.py`，
-以及 `clients/windows` 的 Rust 测试；更详细的测试说明见 Windows 文档。
+测试入口可按功能运行 `pytest tests/test_desktop.py tests/test_api_keys.py`，以及 `clients/windows` 的 Rust 测试；更详细的测试说明见 Windows 文档。端到端 UIA/Live 测试请使用正常权限的 Python，不要用继承低完整性级别（Low integrity）的隔离 venv。
+
+## English at a glance
+
+**Freefall Windows** is an MIT-licensed Windows x64 fork of [Freefall](https://github.com/walidboulanouar/freefall). Upstream is a cross-platform voice-and-screen agent with multi-provider support. This fork focuses on the Windows desktop experience:
+
+- a Start-menu **Freefall 桌面** window that brings models, API keys, consent, confirmations and logs together — no terminal detour required;
+- a real **Qwen Omni Realtime WebRTC** channel carrying microphone audio and live screen frames (latest-frame video, not a 60 fps desktop stream), plus typed follow-ups;
+- Windows-native control work: in-process UI Automation, native Invoke / Toggle / Value actions, DPI-mapped mouse fallback, Chinese control matching, on-screen guidance, and UIPI hints;
+- model presets with an optional escalation model after repeated stalls;
+- DPAPI-protected local API keys, a consent gate before sharing, per-action confirmation, and emergency stop via double `Esc` or `Ctrl+Alt+Shift+Q`.
+
+**Install (Windows 10/11 x64):** download the MSI from [Releases](https://github.com/DH0511/freefall-windows/releases), install, open **Freefall 桌面** from the Start menu, add a model API key, tick consent, and start a live conversation. The MSI is unsigned; only download it from this repository’s Releases page. The demo GIF above is a five-slide compilation of screenshots from an actual run of this build, not a recorded animation.
+
+**Honest limits:** expected latency, vision mistakes and guardrails still matter; the screen video track is latest-frame rather than high-framerate streaming; there is also a clearly-labelled one-click bypass of confirmations for local experimentation. See [`clients/windows/README.md`](clients/windows/README.md) for implementation and validation details.
 
 ## 目录
 
-- `src/freefall/` — 代理主程序、CLI、桌面 HTTP 窗口、实时语音/屏幕后端、
-  Windows UIA/截屏/标注等 Python 实现。
+- `src/freefall/` — 代理主程序、CLI、桌面 HTTP 窗口、实时语音/屏幕后端、Windows UIA / 截屏 / 标注等 Python 实现。
 - `clients/windows/` — Windows 原生客户端、打包脚本、安装器资源和说明。
 - `clients/core/` — 与上游共享的 Rust 核心。
 - `tests/`、`clients/*/tests/` — 自动化测试。
-- `docs/` — 文档和本分支的桌面截图。
+- `docs/` — 文档、桌面截图和 `demo.gif` 演示。
 
 ## 来源、署名和许可
 
@@ -103,6 +110,13 @@ pwsh clients/windows/packaging/build-msi.ps1 -HostPython python
 
 - 上游项目：[walidboulanouar/freefall](https://github.com/walidboulanouar/freefall)
 - 上游许可证：MIT，版权声明保留在 [`LICENSE`](LICENSE) 中。
-- 本分支新增的修改、说明和截图：由 DH0511 维护；同样按 MIT 许可提供。
-- 我们保留上游的 commit 历史，以便逐项追溯哪些是原有实现、哪些是本分支的
-  改动。若发现署名或归属有遗漏，请先通过 Issue 指出，我们会更正。
+- 本分支新增的修改、说明和截图由 DH0511 维护，同样按 MIT 许可提供。
+- 我们保留上游的 commit 历史，以便逐项追溯哪些是原有实现、哪些是本分支的改动。若发现署名或归属有遗漏，请先通过 Issue 指出，我们会更正。
+- 本仓库不是上游官方发布，也不代表 OpenAI、Skydive 或 Qwen 的官方产品。
+
+<details>
+<summary>查看更早的桌面截图</summary>
+
+![Freefall 桌面待命界面](docs/windows-desktop.png)
+
+</details>
