@@ -29,6 +29,11 @@ dependencies = [
   # In-process UI Automation via UIAutomationCore COM.  The old PowerShell
   # probe cold-started a new process and compiled C# on every planner turn.
   "comtypes==1.5.0; sys_platform == 'win32'",
+  # Single-window Windows Graphics Capture.  It reads the selected window's
+  # compositor surface, so another app covering that window cannot blind the
+  # planner.  OpenCV is windows-capture's pixel buffer dependency.
+  "windows-capture==2.0.1; sys_platform == 'win32'",
+  "opencv-python==5.1.0.95; sys_platform == 'win32'",
   "annotated-types==0.8.0",
   "attrs==26.1.0",
   "cffi==2.1.1",
@@ -125,7 +130,12 @@ where = ["src"]
 [tool.setuptools.package-data]
 # tested_models.json: the providers catalog. update_keys.json: public keys that
 # sign the update manifest (design: src/freefall/update.py).
-freefall = ["tested_models.json", "update_keys.json", "model_picks.json"]
+freefall = [
+    "tested_models.json",
+    "update_keys.json",
+    "model_picks.json",
+    "assets/webview2/*",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

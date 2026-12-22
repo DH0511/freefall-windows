@@ -130,6 +130,7 @@ def _config_summary(config_path: str | None) -> tuple[dict[str, Any], str]:
         "safety_checks": bool(cfg.safety_checks),
         "risk_check": str(cfg.risk_check),
         "max_edge": int(cfg.max_edge),
+        "data_dir": str(cfg.data_dir),
         "api_keys": {row["vendor"]: bool(cfg.api_key(row["vendor"])) for row in API_KEY_FIELDS},
     }, where
 
@@ -254,6 +255,9 @@ class DesktopController:
             self._phase = "error"
             self._error = f"配置读取失败：{self._config_error}"
             self._status = self._error
+        self._routine_file = (
+            Path(self._config.get("data_dir") or (Path.home() / ".freefall")) / "routines.json"
+        )
 
     # ------------------------------------------------------------------
     # harmless reads
@@ -269,6 +273,12 @@ class DesktopController:
             if self._confirm is not None:
                 confirm = {k: v for k, v in self._confirm.items() if k != "target_hwnd"}
                 confirm["seconds_left"] = max(0, int(confirm["deadline"] - now + 0.999))
+            try:
+                from .skills import listing as routine_listing
+
+                routines = routine_listing(self._routine_file)
+            except Exception:
+                routines = []
             return {
                 "phase": self._phase,
                 "status": self._status,
@@ -286,6 +296,7 @@ class DesktopController:
                     int(max(0.0, now - self._session_started)) if self._session_started else 0
                 ),
                 "recent": self._recent[-10:],
+                "routines": routines,
             }
 
     # ------------------------------------------------------------------
@@ -299,6 +310,7 @@ class DesktopController:
         mode: str = "live",
         text: str = "",
         privacy_window: str = "",
+        save_routine: str = "",
     ) -> tuple[bool, str]:
         with self._lock:
             if self._phase in _ACTIVE:
@@ -319,6 +331,7 @@ class DesktopController:
             self._logged = bool(logged)
             self._mode = mode
             self._privacy_window = str(privacy_window or "").strip()
+            save_routine = str(save_routine or "").strip() if mode == "drive" else ""
             self._phase = "starting"
             self._status = (
                 "正在连接实时模型和屏幕…" if mode == "live" else "正在启动桌面任务…"
@@ -347,7 +360,11 @@ class DesktopController:
                     self._status = self._error
                     return False, self._error
             command = self._command(
-                logged, mode=mode, text=text, privacy_window=self._privacy_window
+                logged,
+                mode=mode,
+                text=text,
+                privacy_window=self._privacy_window,
+                save_routine=save_routine,
             )
             env = os.environ.copy()
             env["PYTHONUTF8"] = "1"
@@ -561,6 +578,16 @@ class DesktopController:
         ).start()
         return True, ""
 
+    def delete_routine(self, name: str) -> tuple[bool, str]:
+        """Remove one validated local routine; the file is never left partial."""
+        from .skills import RoutineLibraryError, delete
+
+        try:
+            removed = delete(self._routine_file, str(name or "").strip())
+        except RoutineLibraryError as exc:
+            return False, str(exc)
+        return (True, "") if removed else (False, "技能库里没有这个名字。")
+
     def send_text(self, text: str, *, consent: bool = False) -> tuple[bool, str]:
         """Send a typed message to the live conversation (or start a text task)."""
         text = str(text or "").strip()
@@ -615,6 +642,7 @@ class DesktopController:
         mode: str = "live",
         text: str = "",
         privacy_window: str = "",
+        save_routine: str = "",
     ) -> list[str]:
         if self._child_argv is not None:
             return list(self._child_argv)
@@ -630,6 +658,9 @@ class DesktopController:
                 cmd += ["--dry-run"]
             if privacy_window:
                 cmd += ["--privacy-window", privacy_window]
+            cmd += ["--routines-file", str(self._routine_file)]
+            if save_routine and mode == "drive":
+                cmd += ["--save-routine", save_routine]
             if logged:
                 cmd += ["--runs-dir", str(Path.home() / ".freefall" / "runs")]
             cmd += ["--text", text]
@@ -840,7 +871,31 @@ class DesktopHTTPServer(ThreadingHTTPServer):
     def __init__(self, address: tuple[str, int], controller: DesktopController) -> None:
         self.controller = controller
         self.token = secrets.token_urlsafe(32)
+        self._hud_proc: subprocess.Popen[bytes] | None = None
+        self._hud_lock = threading.Lock()
         super().__init__(address, _Handler)
+
+    def start_hud(self) -> tuple[bool, str]:
+        """Open (or keep) the native WebView2 heads-up display."""
+        with self._hud_lock:
+            if self._hud_proc is not None and self._hud_proc.poll() is None:
+                return True, ""
+            try:
+                from .hud import start_hud
+
+                url = f"http://127.0.0.1:{self.server_port}/hud"
+                self._hud_proc = start_hud(url)
+                return True, ""
+            except Exception as exc:
+                return False, f"悬浮小窗启动失败：{type(exc).__name__}: {exc}"
+
+    def stop_hud(self) -> None:
+        with self._hud_lock:
+            proc, self._hud_proc = self._hud_proc, None
+        if proc is not None:
+            from .hud import stop_hud
+
+            stop_hud(proc)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -901,6 +956,12 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/favicon.ico":
             self._send(204, b"", "image/x-icon")
             return
+        if path == "/hud":
+            from .hud import render_hud_page
+
+            page = render_hud_page(self.server.token).encode("utf-8")
+            self._send(200, page, "text/html; charset=utf-8")
+            return
         if path == "/api/state":
             if not self._authed():
                 self._json(403, {"error": "Forbidden"})
@@ -947,7 +1008,10 @@ class _Handler(BaseHTTPRequestHandler):
                 mode=str(data.get("mode") or "live"),
                 text=str(data.get("text") or ""),
                 privacy_window=str(data.get("privacy_window") or ""),
+                save_routine=str(data.get("save_routine") or ""),
             )
+        elif path == "/api/routine/delete":
+            ok, error = ctrl.delete_routine(str(data.get("name") or ""))
         elif path == "/api/send_text":
             ok, error = ctrl.send_text(
                 str(data.get("text") or ""), consent=bool(data.get("consent"))
@@ -964,6 +1028,8 @@ class _Handler(BaseHTTPRequestHandler):
             )
         elif path == "/api/ollama":
             ok, error = ctrl.connect_ollama(str(data.get("model") or ""))
+        elif path == "/api/hud":
+            ok, error = self.server.start_hud()
         elif path == "/api/stop":
             ok, error = ctrl.stop()
         elif path == "/api/clear":
@@ -1059,6 +1125,10 @@ def serve_desktop(
     thread.start()
     print(f"Freefall desktop: {url}", flush=True)
     print("Leave this window open.  Close the Freefall window to stop the session.", flush=True)
+    if os.environ.get("FREEFALL_NO_HUD") != "1":
+        ok, error = server.start_hud()
+        if not ok:
+            print(f"Freefall desktop: {error}", file=sys.stderr, flush=True)
     stop_event = threading.Event()
     if os.name == "nt":
         try:
@@ -1094,6 +1164,7 @@ def serve_desktop(
         pass
     finally:
         controller.shutdown()
+        server.stop_hud()
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
@@ -1154,7 +1225,7 @@ button.secondary{border:1px solid #38516f;border-radius:11px;padding:11px 20px;c
 .badge{display:inline-block;font-size:11px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;color:#f0bd6d;background:#3b2e17;border:1px solid #67512a;border-radius:99px;padding:3px 11px}.card h3{font-size:23px;margin:14px 0 8px}.card p{color:var(--muted);margin:0 0 15px;font-size:13.5px}
 .confirm-text{background:#101923;border:1px solid #32455d;border-radius:10px;padding:15px 16px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:15px;line-height:1.6}
 .cardbtns{display:flex;gap:11px;margin-top:19px}.allow{border:0;border-radius:10px;background:#2f9b74;color:#fff;font-weight:700;padding:11px 21px;cursor:pointer;font-size:15px}.deny{border:1px solid #4f5a6b;border-radius:10px;background:#222b39;color:#d8e1ec;font-weight:600;padding:11px 20px;cursor:pointer;font-size:15px}.allow:disabled,.deny:disabled{opacity:.5}.count{color:#a6b6cb;font-size:13px;margin-left:auto;align-self:center}
-.modes{display:flex;gap:8px;flex-wrap:wrap;margin:17px 0 4px}.mode{border:1px solid #2e425c;border-radius:9px;padding:7px 10px;background:#111c2b;color:var(--muted);font-size:12.5px;cursor:pointer}.mode.on{border-color:#4b91f7;background:#1b3150;color:#eaf3ff}.mode input{display:none}
+.modes{display:flex;gap:8px;flex-wrap:wrap;margin:17px 0 4px}.mode{border:1px solid #2e425c;border-radius:9px;padding:7px 10px;background:#111c2b;color:var(--muted);font-size:12.5px;cursor:pointer}.mode.on{border-color:#4b91f7;background:#1b3150;color:#eaf3ff}.mode input{display:none}.hudrow{display:flex;justify-content:flex-end;margin:-4px 0 0}.hudrow button{padding:6px 12px;font-size:12.5px}
 .scope{display:flex;gap:8px;align-items:center;padding:12px 22px 0;color:var(--muted);font-size:12.5px}.scope select{max-width:260px;background:#172233;color:var(--text);border:1px solid #344861;border-radius:7px;padding:5px 8px}
 .modelpanel{margin-top:16px;border:1px solid #294464;border-radius:16px;background:linear-gradient(135deg,#12243a,#111a28);box-shadow:0 16px 38px #00000022;overflow:hidden}
 .modelhead{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;padding:14px 22px 0}.modelhead .eyebrow{color:#9ac9ff}.modelhead h3{font-size:14px;margin:0}.modelhead .mini{font-size:12px;color:var(--muted)}
@@ -1197,6 +1268,7 @@ button.secondary{border:1px solid #38516f;border-radius:11px;padding:11px 20px;c
       <label class="mode"><input type="radio" name="mode" value="guide">屏幕画框教学</label>
       <label class="mode"><input type="radio" name="mode" value="dry-run">仅规划预演</label>
     </div>
+    <div class="hudrow"><button class="secondary" id="hudButton" type="button" title="原生 WebView2 悬浮小窗：不抢焦点，始终显示当前步骤">打开悬浮小窗</button></div>
     <details class="playground"><summary>新手游乐场 · 点一个任务试试看</summary><span class="mini">不会自动执行：点击只会把任务放进下面的输入框；确认好再按“发送文字”或点“开始实时对话”。确认弹窗和急停照常生效。</span><div class="quests"><button type="button" data-task="打开计算器，计算 7 加 8，告诉我结果。"><b>关卡 1 · 算术</b>打开计算器算 7 + 8</button><button type="button" data-task="打开记事本，输入“你好，Freefall”，不要保存。"><b>关卡 2 · 输入</b>在记事本里写一句话</button><button type="button" data-task="打开文件资源管理器，看看当前文件夹里有什么。"><b>关卡 3 · 观察</b>打开资源管理器看一看</button></div></details>
     <section class="modelpanel" aria-labelledby="modelTitle">
       <div class="modelhead"><span class="eyebrow">MODEL</span><h3 id="modelTitle">模型选择</h3><span class="mini">选好立即保存 · 下次开始对话时生效 · 对话中不能切换</span></div>
@@ -1220,6 +1292,11 @@ button.secondary{border:1px solid #38516f;border-radius:11px;padding:11px 20px;c
         <label class="modelfield" for="key_openai">OpenAI<input id="key_openai" class="keyinput" data-env="OPENAI_API_KEY" data-vendor="openai" type="password" autocomplete="new-password" placeholder="粘贴 API Key" spellcheck="false"><span class="mhint" id="keyHint_openai">未配置</span></label>
       </div>
       <div class="keyactions"><button class="secondary" id="saveApiKeys" type="button">保存 API 密钥</button><span class="mini" id="keySaveState" aria-live="polite"></span></div>
+    </section>
+    <section class="modelpanel routinepanel" aria-labelledby="routineTitle">
+      <div class="modelhead"><span class="eyebrow">ROUTINES</span><h3 id="routineTitle">Routine 技能库 · 做一遍就学会</h3><span class="mini">只回放成功过的可见控件步骤 · 界面变了会退回规划，不盲点</span></div>
+      <div id="routineList" class="routinelist"></div>
+      <div class="keyactions"><label><input type="checkbox" id="saveRoutine"> 完成后，把这次成功任务存成技能</label><input id="routineName" type="text" maxlength="80" autocomplete="off" placeholder="技能名，例如：打开计算器算账"></div>
     </section>
     <section class="panel" aria-label="开始实时对话">
       <div class="scope"><label for="privacy">操作窗口</label><select id="privacy"><option value="">整个屏幕</option></select></div>
@@ -1305,6 +1382,21 @@ function render(s){
  const active=['starting','live','stopping'].includes(s.phase);
  fillModelPicker(s);
  fillApiKeyState(s);
+ {
+  const box=$('routineList'); if(box){
+   box.innerHTML='';
+   if(!(s.routines||[]).length){const emp=document.createElement('span');emp.className='mini';emp.textContent='还没有保存的技能。';box.append(emp)}
+   for(const r of (s.routines||[])){
+    const row=document.createElement('div');row.className='routinerow';
+    const run=document.createElement('button');run.type='button';run.className='secondary';run.textContent=r.name+' · '+r.steps+' 步';run.disabled=active;
+    run.addEventListener('click',()=>{const inp=document.querySelector('input[name="mode"][value="drive"]');if(inp){inp.checked=true;updateMode()}$('taskText').value='run '+r.name;$('taskText').focus();$('taskText').scrollIntoView({block:'center',behavior:'smooth'})});
+    const del=document.createElement('button');del.type='button';del.className='secondary';del.textContent='删除';del.disabled=active;
+    del.addEventListener('click',async()=>{try{await api('/api/routine/delete',{method:'POST',body:{name:r.name}});showError('')}catch(e){showError(e.message)}refresh(true)});
+    row.append(run,del);box.append(row);
+   }
+  }
+  if($('saveRoutine')){$('saveRoutine').disabled=active;$('routineName').disabled=active}
+ }
  $('start').disabled=active||!!s.config_error;
  $('stop').disabled=!active;
  $('consent').disabled=active;
@@ -1358,9 +1450,10 @@ $('start').addEventListener('click',async()=>{
  if(!$('consent').checked){$('consentBox').classList.remove('invalid');void $('consentBox').offsetWidth;$('consentBox').classList.add('invalid');showError('请先勾选允许发送屏幕和麦克风。');return}
  const mode=currentMode(); const text=$('taskText').value.trim();
  if(mode!=='live'&&!text){showError('请在窗口下方的输入框写下文字任务。');$('taskText').focus();return}
+ if(mode==='drive'&&$('saveRoutine').checked&&!$('routineName').value.trim()){showError('给要保存的技能起个名字，或取消保存。');$('routineName').focus();return}
  try{
   if(mode==='live')await api('/api/start',{method:'POST',body:{consent:true,log:$('logsave').checked,privacy_window:$('privacy').value}});
-  else await api('/api/task',{method:'POST',body:{consent:true,log:$('logsave').checked,mode,text,privacy_window:$('privacy').value}});
+  else await api('/api/task',{method:'POST',body:{consent:true,log:$('logsave').checked,mode,text,privacy_window:$('privacy').value,save_routine:mode==='drive'&&$('saveRoutine').checked?$('routineName').value.trim():''}});
  }catch(e){showError(e.message)}
  refresh(true);
 });
@@ -1373,7 +1466,8 @@ $('sendTask').addEventListener('click',async()=>{
   else if(mode==='live'){showError('请先点「开始实时对话」，连接后再发送文字。');return}
   else{
    if(!$('consent').checked){$('consentBox').classList.remove('invalid');void $('consentBox').offsetWidth;$('consentBox').classList.add('invalid');showError('请先勾选允许发送屏幕和麦克风。');return}
-   await api('/api/task',{method:'POST',body:{consent:true,log:$('logsave').checked,mode,text,privacy_window:$('privacy').value}});$('taskText').value='';showError('')
+   if(mode==='drive'&&$('saveRoutine').checked&&!$('routineName').value.trim()){showError('给要保存的技能起个名字，或取消保存。');$('routineName').focus();return}
+   await api('/api/task',{method:'POST',body:{consent:true,log:$('logsave').checked,mode,text,privacy_window:$('privacy').value,save_routine:mode==='drive'&&$('saveRoutine').checked?$('routineName').value.trim():''}});$('taskText').value='';showError('');$('saveRoutine').checked=false
   }
  }catch(e){showError(e.message)}
  refresh(true);
@@ -1409,6 +1503,7 @@ $('saveApiKeys').addEventListener('click',async()=>{
 });
 $('allow').addEventListener('click',async()=>{ $('allow').disabled=true;$('deny').disabled=true;try{await api('/api/confirm',{method:'POST',body:{allow:true}})}catch(e){showError(e.message)}refresh(true)});
 $('deny').addEventListener('click',async()=>{ $('allow').disabled=true;$('deny').disabled=true;try{await api('/api/confirm',{method:'POST',body:{allow:false}})}catch(e){showError(e.message)}refresh(true)});
+if($('hudButton'))$('hudButton').addEventListener('click',async()=>{try{await api('/api/hud',{method:'POST',body:{}});showError('')}catch(e){showError(e.message)}});
 window.addEventListener('focus',()=>{if(window.innerWidth>=760)setTimeout(()=>{const t=$('taskText');if(t&&!t.disabled)t.focus()},80)});
 setInterval(refresh,400);
 refresh(true);

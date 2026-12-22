@@ -510,3 +510,40 @@ never replaced.  `freefall.cmd` only starts the legacy brain for modes 1/2/3/5;
 Live and Python UIA modes run directly.  The tray Stop command uses the local
 `Local\FreefallStop` named event.  The launcher, shortcuts and executable carry
 the Freefall icon and 0.3.1 PE version metadata.
+
+### Three-phase Windows build (2026-12-23)
+
+**Phase 1 — small-model speed and accuracy.** `capture/viewport.py` carries an
+optional viewport in the frame metadata and the Excel-like coordinate mapper
+uses its scale and origin. `capture/roi.py` crops to the foreground window
+(with a full-desktop fallback for maximized, system, self or too-large
+windows). `brain/reflex.py` adds an Action Reflex hint after a frame-verified
+action so Flash does not repeat a successful click. `#N` annotations now reach
+the element table in Live and Guide, while Guide still never clicks. Exact
+Windows high-frequency phrases are handled by `instant.py` without a model
+call and still pass the normal safety gate.
+
+**Phase 2 — conversation and memory.** `live/voice_confirm.py` handles short
+affirmative/negative answers on the pending confirmation only; long or fuzzy
+utterances cannot confirm. The Routine library saves only successful visible
+role/name steps (never raw coordinates or password values) in
+`routines.json`, can be recorded from the desktop or
+`freefall run --live --text ... --save-routine NAME`, and replays with a
+planner fallback when the UI changes. `--capture-backend wgc
+--privacy-window APP` uses Windows Graphics Capture for a single window
+surface so an occluding window does not hide the target.
+
+**Phase 3 — ready-to-try desktop experience.** The bundled WebView2
+floating HUD (`hud.py`, `assets/webview2/`) is topmost and non-activating,
+polls state and exposes a close button; disable it with
+`FREEFALL_NO_HUD=1`. The desktop Ollama wizard only probes
+`127.0.0.1:11434` and switches the task planner, never realtime voice. The
+three beginner playground cards only fill the task box and do not auto-run.
+
+Validation: focused three-phase suite, 331 passed in the normal Python 3.13
+runtime; WGC occluded-window capture and an installed-build HUD launch were
+also checked. Packaging includes the WebView2 DLLs and `hud_host.ps1`; a
+regression test guards their package-data entries. Final MSI:
+**113,798,773 bytes**, SHA-256
+`04085879F05F5AFC03C1E32057EC6574EBDC73C2818D71E3DDCFCE7F78FB1833`.
+No OSWorld re-run was made.

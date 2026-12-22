@@ -479,6 +479,10 @@ class Brain:
         # None = no tables here, coordinates only.
         self.elements = elements
         self.table = None  # the table shown to the model this turn
+        # Optional local routine recorder (tasks.routines.Recording). It is
+        # enabled by the CLI/desktop only for an explicit real task; the
+        # server protocol client owns its own recorder.
+        self.recording = None
         self._watch_base: Frame | None = None  # frame the continuous observer compares against
         self._roi_prev: tuple[int, int, int, int] | None = None
         # Where the pointer and keyboard focus will be once the lines assessed
@@ -1672,6 +1676,18 @@ class Brain:
             status += ", would ask user" if self.cfg.dry_run else ""
         self.confirmed.append(f"{cmd.as_written} ({status})")
         self._report(cmd, res.events, verdict, timing)
+        if (
+            res.error is None
+            and self.recording is not None
+            and not self.cfg.dry_run
+            and verdict.action in ("allow", "confirm")
+        ):
+            # Use the same semantic mapping as the server path: element lines
+            # already carry their element, a successful left click adopts
+            # the smallest control under its point. Bare keys become a
+            # planner hand-off, never a raw command in the saved routine.
+            hit = self._hit(cmd.args["x"], cmd.args["y"]) if cmd.verb == "click" else None
+            self.recording.acknowledge(cmd, hit)
         if cmd.verb == "note" and res.error is None:
             self.tasks.note_for(note_task_id, cmd.args["text"])
         if cmd.verb == "open" and res.error is None:

@@ -1232,12 +1232,62 @@ async def _run_async(args, cfg: Config) -> int:
         if not task_text:
             out("nothing to do: pass --text or --voice/--voice-file")
             return 2
+        from .server.routines import handoff as routine_handoff
+        from .server.routines import match as match_routine
+        from .server.routines import replay as replay_routine
+        from .skills import RoutineLibraryError, load as load_routines
+        from .skills import save as save_routine
+        from .tasks.routines import Recording
+
+        routine_file = (
+            Path(args.routines_file).expanduser()
+            if getattr(args, "routines_file", None)
+            else Path(cfg.data_dir) / "routines.json"
+        )
+        try:
+            routine_library = load_routines(routine_file)
+        except RoutineLibraryError as exc:
+            out(f"warning: routine library ignored: {exc}")
+            routine_library = {}
+        routine = None if guide else match_routine(routine_library, task_text)
+        recording = None
+        if routine is None and getattr(args, "save_routine", None):
+            if not live:
+                out("warning: --save-routine records only a real --live task; this run will not save one")
+            else:
+                recording = Recording(task_text, cfg.privacy_window or "Windows desktop")
+                brain.recording = recording
+                out(f"recording routine: {args.save_routine}")
         # The database outlives this process. A new request owns its notes,
         # even if a previous command left an unfinished task active.
         request = tasks.add(task_text, activate=True)
         brain.note_task_id = request.id
-        out(f"task: {task_text}")
-        result = await brain.run(task_text)
+        if routine is None:
+            out(f"task: {task_text}")
+            result = await brain.run(task_text)
+        else:
+            # server.routines.replay is deliberately shared with the protocol
+            # client. It only needs this tiny session shape for stop/mode
+            # checks; the CLI has no persistent session object.
+            from types import SimpleNamespace
+
+            out(f"routine: {len(routine.steps)} steps, no model call on a clean replay")
+            host = SimpleNamespace(
+                mode="drive" if live else "dry-run",
+                stopping=False,
+                guard_tripped=lambda: bool(killswitch.stopped),
+            )
+            executor.s = host  # type: ignore[attr-defined]
+            try:
+                result = await replay_routine(brain, routine)
+                if result is None:
+                    hint = routine_handoff(brain, routine)
+                    brain.hints.append(hint)
+                    brain.private_hints.append(hint)
+                    out("routine: target changed; asking the planner to finish the request")
+                    result = await brain.run(routine.request)
+            finally:
+                del executor.s
     except KeyboardInterrupt:
         killswitch.trigger("Ctrl+C")
         raise
@@ -1245,6 +1295,18 @@ async def _run_async(args, cfg: Config) -> int:
         # The planner can activate another task or finish this one explicitly.
         if result.status == "done" and (record := tasks.get(request.id)) and record.status != "done":
             tasks.done(request.id)
+        if recording is not None:
+            candidate = recording.candidate(result.status)
+            if candidate is None:
+                out("routine not saved: task did not finish with replayable visible-element steps")
+            else:
+                try:
+                    save_routine(routine_file, args.save_routine, candidate)
+                except RoutineLibraryError as exc:
+                    out(f"routine not saved: {exc}")
+                else:
+                    out(f"routine saved: {args.save_routine} ({len(candidate.steps)} steps)")
+                    out(f'run it later with: freefall run --text "run {args.save_routine}"')
     finally:
         executor.release_all()
         capturer.stop()
@@ -1892,7 +1954,7 @@ def build_parser() -> argparse.ArgumentParser:
             metavar="APP",
             help="Windows: show only this app window (exe stem or title); black out everything else",
         )
-        sp.add_argument("--capture-backend", default="auto", choices=["auto", "sck", "mss"])
+        sp.add_argument("--capture-backend", default="auto", choices=["auto", "sck", "mss", "wgc"])
 
     r = sub.add_parser("run", help="run the agent loop")
     common(r)
@@ -1943,6 +2005,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     r.add_argument(
         "--no-confirm", action="store_true", help="never ask before sending, deleting, paying or entering credentials"
+    )
+    r.add_argument(
+        "--routines-file",
+        metavar="PATH",
+        help="validated local routine library (default: <data_dir>/routines.json)",
+    )
+    r.add_argument(
+        "--save-routine",
+        metavar="NAME",
+        help="after a successful --live task, save its visible-element steps as a reusable routine",
     )
     r.add_argument("--quiet", action="store_true", help="hide mapped OS events")
     r.set_defaults(func=cmd_run)

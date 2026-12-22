@@ -334,8 +334,10 @@ def make_backend(
     if sys.platform == "win32":
         if prefer in ("sck", "screencapturekit"):
             raise CaptureError("sck is macOS-only; use --capture-backend mss on Windows")
+        if prefer == "wgc" and not privacy_window:
+            raise CaptureError("wgc needs a single-window privacy target (--privacy-window)")
         if prefer == "auto":
-            prefer = "mss"
+            prefer = "wgc" if privacy_window else "mss"
     if prefer in ("auto", "sck", "screencapturekit"):
         try:
             return SCKBackend(exclude_bundle_ids)
@@ -346,4 +348,14 @@ def make_backend(
             return MSSBackend(exclude_bundle_ids=exclude_bundle_ids, privacy_window=privacy_window)
         except Exception as exc:
             errors.append(f"mss: {exc}")
+    if prefer == "wgc":
+        try:
+            from .wgc import WGCWindowBackend
+
+            fallback = MSSBackend(
+                exclude_bundle_ids=exclude_bundle_ids, privacy_window=privacy_window
+            )
+            return WGCWindowBackend(privacy_window, fallback=fallback)
+        except Exception as exc:
+            errors.append(f"wgc: {exc}")
     raise CaptureError("; ".join(errors) or f"unknown capture backend {prefer}")
