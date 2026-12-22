@@ -350,6 +350,11 @@ def test_desktop_model_picker_markup_and_choices_are_exposed(tmp_path):
     assert 'id="escalationModelPick"' in page
     assert 'class="modelpanel"' in page and "模型选择" in page
     assert "fillModelPicker" in page and "/api/model" in page
+    assert 'class="playground"' in page and "新手游乐场" in page
+    assert page.count("data-task=") == 3
+    assert "7 加 8" in page and "不会自动执行" in page
+    assert 'id="ollamaTitle"' in page and "/api/ollama" in page
+    assert 'id="ollamaProbe"' in page and "检查本机 Ollama" in page
 
     ctrl = DesktopController(str(_config(tmp_path)))
     state = ctrl.snapshot()

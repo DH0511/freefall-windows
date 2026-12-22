@@ -445,6 +445,22 @@ class DesktopController:
             except Exception:
                 return False, "无法把 API 密钥保存到这台电脑。"
 
+    def probe_ollama(self) -> dict[str, Any]:
+        """Ask the local Ollama daemon which models are already installed."""
+        from .ollama_wizard import probe_ollama
+
+        return probe_ollama()
+
+    def connect_ollama(self, model_name: str) -> tuple[bool, str]:
+        """Save a discovered local model through the same validated path."""
+        from .ollama_wizard import ollama_spec
+
+        try:
+            spec = ollama_spec(model_name)
+        except ValueError as exc:
+            return False, str(exc)
+        return self.set_model("provider", spec)
+
     def set_model(self, field: str, value: str) -> tuple[bool, str]:
         """Persist a model choice without handing arbitrary text to the UI."""
         allowed_fields = ("live_provider", "provider", "escalation_provider")
@@ -897,6 +913,12 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             self._json(200, {"windows": list_desktop_windows()})
             return
+        if path == "/api/ollama":
+            if not self._authed():
+                self._json(403, {"error": "Forbidden"})
+                return
+            self._json(200, self.server.controller.probe_ollama())
+            return
         self._json(404, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
@@ -940,6 +962,8 @@ class _Handler(BaseHTTPRequestHandler):
             ok, error = ctrl.set_api_key(
                 str(data.get("env") or ""), str(data.get("value") or "")
             )
+        elif path == "/api/ollama":
+            ok, error = ctrl.connect_ollama(str(data.get("model") or ""))
         elif path == "/api/stop":
             ok, error = ctrl.stop()
         elif path == "/api/clear":
@@ -1144,6 +1168,8 @@ button.secondary{border:1px solid #38516f;border-radius:11px;padding:11px 20px;c
 .keyinput::placeholder{color:#5f7895}.keyinput:focus{outline:2px solid #5796df;outline-offset:1px}.keyinput:disabled{opacity:.55}
 .keyactions{display:flex;gap:12px;align-items:center;padding:0 22px 16px}.keyactions .secondary{padding:8px 14px;font-size:13px}
 .composer{display:flex;gap:8px;padding:0 22px 18px}.composer input{flex:1;min-width:0;border:1px solid #344861;border-radius:9px;padding:10px 12px;background:#0e1826;color:var(--text);font:inherit}.composer button{padding:9px 15px;font-size:13px}
+.playground{margin:14px 0 0;border:1px solid #31513f;border-radius:14px;background:linear-gradient(135deg,#10251d,#111a24);padding:12px 18px}.playground summary{cursor:pointer;font-weight:700;color:#c9f5da}.playground .mini{display:block;margin:6px 0 10px;color:var(--muted);font-size:12px}.playground .quests{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.playground button{border:1px solid #3f7359;border-radius:9px;background:#173326;color:#dff7e9;padding:9px 11px;text-align:left;cursor:pointer;font:12.5px inherit}.playground button:hover{border-color:#72d6a3}.playground button b{display:block;color:#7de1ad;font-size:11px;margin-bottom:3px}
+.ollamachoices{display:flex;flex-wrap:wrap;gap:8px;padding:0 22px 16px}.ollamachoices button{border:1px solid #3b6a88;border-radius:8px;background:#122638;color:#d8edf9;padding:7px 11px;cursor:pointer;font:12px "Segoe UI",sans-serif}.ollamachoices button:hover{border-color:#70b7dd}
 @media(max-width:760px){.shell{grid-template-columns:1fr}.rail{border-right:0;border-bottom:1px solid var(--line);padding:18px 22px;gap:12px}.steps,.hintbox,.shortcuts{display:none}.main{padding:22px 18px}.top{gap:10px}h2#statusTitle{font-size:24px}.timer{display:none}.transcript{max-height:46vh}.modelgrid{grid-template-columns:1fr}}
 </style>
 </head>
@@ -1171,6 +1197,7 @@ button.secondary{border:1px solid #38516f;border-radius:11px;padding:11px 20px;c
       <label class="mode"><input type="radio" name="mode" value="guide">屏幕画框教学</label>
       <label class="mode"><input type="radio" name="mode" value="dry-run">仅规划预演</label>
     </div>
+    <details class="playground"><summary>新手游乐场 · 点一个任务试试看</summary><span class="mini">不会自动执行：点击只会把任务放进下面的输入框；确认好再按“发送文字”或点“开始实时对话”。确认弹窗和急停照常生效。</span><div class="quests"><button type="button" data-task="打开计算器，计算 7 加 8，告诉我结果。"><b>关卡 1 · 算术</b>打开计算器算 7 + 8</button><button type="button" data-task="打开记事本，输入“你好，Freefall”，不要保存。"><b>关卡 2 · 输入</b>在记事本里写一句话</button><button type="button" data-task="打开文件资源管理器，看看当前文件夹里有什么。"><b>关卡 3 · 观察</b>打开资源管理器看一看</button></div></details>
     <section class="modelpanel" aria-labelledby="modelTitle">
       <div class="modelhead"><span class="eyebrow">MODEL</span><h3 id="modelTitle">模型选择</h3><span class="mini">选好立即保存 · 下次开始对话时生效 · 对话中不能切换</span></div>
       <div class="modelgrid">
@@ -1178,6 +1205,11 @@ button.secondary{border:1px solid #38516f;border-radius:11px;padding:11px 20px;c
         <label class="modelfield" for="taskModelPick">任务规划 / 自动操作<select id="taskModelPick" class="modelpick" data-field="provider" aria-label="任务规划模型"></select><span class="mhint" id="taskModelHint"></span></label>
         <label class="modelfield" for="escalationModelPick">连续卡住时自动升级<select id="escalationModelPick" class="modelpick" data-field="escalation_provider" aria-label="难题升级模型"></select><span class="mhint" id="escalationModelHint"></span></label>
       </div>
+    </section>
+    <section class="modelpanel ollamapanel" aria-labelledby="ollamaTitle">
+      <div class="modelhead"><span class="eyebrow">LOCAL</span><h3 id="ollamaTitle">Ollama 本地模型 · 一键接入</h3><span class="mini">只查本机 127.0.0.1:11434 · 不下载模型 · 只替换任务规划模型，实时语音仍用 Qwen</span></div>
+      <div class="keyactions"><button class="secondary" id="ollamaProbe" type="button">检查本机 Ollama</button><span class="mini" id="ollamaStatus" aria-live="polite">先装好并打开 Ollama，再点检查。</span></div>
+      <div class="ollamachoices" id="ollamaChoices"></div>
     </section>
     <section class="modelpanel keypanel" aria-labelledby="apiKeyTitle">
       <div class="modelhead"><span class="eyebrow">API</span><h3 id="apiKeyTitle">API 密钥</h3><span class="mini">只保存在这台电脑（Windows 加密） · 留空不改 · 对话中不能修改</span></div>
@@ -1320,7 +1352,8 @@ async function loadWindows(){
  }catch(_){}
 }
 document.querySelectorAll('input[name="mode"]').forEach(el=>el.addEventListener('change',updateMode));
-$('taskText').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('sendTask').click()}});
+ $('taskText').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('sendTask').click()}});
+ document.querySelectorAll('.playground [data-task]').forEach(b=>b.addEventListener('click',()=>{ $('taskText').value=b.getAttribute('data-task')||''; $('taskText').focus(); $('taskText').scrollIntoView({block:'center',behavior:'smooth'}); }));
 $('start').addEventListener('click',async()=>{
  if(!$('consent').checked){$('consentBox').classList.remove('invalid');void $('consentBox').offsetWidth;$('consentBox').classList.add('invalid');showError('请先勾选允许发送屏幕和麦克风。');return}
  const mode=currentMode(); const text=$('taskText').value.trim();
@@ -1350,6 +1383,20 @@ $('noSafety').addEventListener('change',async()=>{const unrestricted=$('noSafety
 document.querySelectorAll('.modelpick').forEach(sel=>sel.addEventListener('change',async()=>{
  try{const data=await api('/api/model',{method:'POST',body:{field:sel.dataset.field,value:sel.value}});showError('');if(data.state)render(data.state)}catch(e){showError(e.message);refresh(true)}
 }));
+$('ollamaProbe').addEventListener('click',async()=>{
+ $('ollamaChoices').innerHTML=''; $('ollamaProbe').disabled=true; $('ollamaStatus').textContent='正在检查本机 Ollama…';
+ try{
+  const d=await api('/api/ollama');
+  if(!d.ok){$('ollamaStatus').textContent=d.error||'没有找到本机 Ollama。'; return}
+  if(!d.models.length){$('ollamaStatus').textContent='Ollama 在运行，但还没有模型。先拉取一个模型（如 qwen3:8b）。'; return}
+  $('ollamaStatus').textContent='发现 '+d.models.length+' 个模型，点一个即保存为任务规划模型：';
+  for(const name of d.models){
+   const b=document.createElement('button'); b.type='button'; b.textContent=name;
+   b.addEventListener('click',async()=>{try{await api('/api/ollama',{method:'POST',body:{model:name}}); $('ollamaStatus').textContent='已接入本地模型 '+name+'，下次开始对话时生效。'; refresh(true)}catch(e){$('ollamaStatus').textContent=e.message}});
+   $('ollamaChoices').appendChild(b);
+  }
+ }catch(e){$('ollamaStatus').textContent=e.message}finally{$('ollamaProbe').disabled=false}
+});
 $('saveApiKeys').addEventListener('click',async()=>{
  const pending=KEY_FIELDS.map(([id])=>({input:$(id),env:$(id).dataset.env,value:$(id).value.trim()})).filter(x=>x.value);
  if(!pending.length){showError('请先在 API 密钥栏里填入密钥。');return}
