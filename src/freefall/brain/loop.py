@@ -238,6 +238,8 @@ class BrainConfig:
     # grounding zoom. Both are visual-only aids; neither changes action policy.
     som_overlay: bool = True
     grounder_zoom: bool = True
+    auto_roi: bool = True
+    action_reflex: bool = True
     # The Freefall app client runs the lines: it can `open "Name"` (prompt.py).
     app_client: bool = False
     # Local Windows CLI / desktop runner has native `windows_open` (`open "Name"`).
@@ -478,6 +480,7 @@ class Brain:
         self.elements = elements
         self.table = None  # the table shown to the model this turn
         self._watch_base: Frame | None = None  # frame the continuous observer compares against
+        self._roi_prev: tuple[int, int, int, int] | None = None
         # Where the pointer and keyboard focus will be once the lines assessed
         # so far have run (safety gate targets, `_plan`), and where the
         # held mouse button went down.
@@ -1858,12 +1861,7 @@ class Brain:
 
     def _annotate_planner_images(self, images: list[Frame], table) -> list[Frame]:
         """Give the planner a private SoM-annotated copy of the newest frame."""
-        if (
-            self.cfg.som_overlay
-            and not self.cfg.guide
-            and table is not None
-            and images
-        ):
+        if self.cfg.som_overlay and table is not None and images:
             try:
                 images[-1] = annotate_frame_with_som(images[-1], table)
             except Exception:
@@ -1958,6 +1956,19 @@ class Brain:
         self._planned_held = set(self.gate.held)
         self._plan_app = await self.front_bundle()
         table = self.table
+        if getattr(self.cfg, "auto_roi", False):
+            try:
+                from ..capture.roi import foreground_crop
+                from ..capture.viewport import project_table
+
+                view, roi_viewport, _roi_window = foreground_crop(frame, previous=self._roi_prev)
+                if roi_viewport:
+                    frame = view
+                    frames[-1] = frame
+                    self.table = table = project_table(table, roi_viewport) if table else None
+                self._roi_prev = roi_viewport
+            except Exception:
+                self._roi_prev = None
         request_t = self.clock.now()
         obs_t = max(frame.t, frame.meta.get("verified_t", frame.t))
         # feedback clock: this request includes the frames that showed earlier effects
@@ -2002,6 +2013,12 @@ class Brain:
         notice = getattr(self.elements, "last_notice", None) if self.elements else None
         if notice:
             parts["hints"] = [*parts["hints"], notice]
+        if self._roi_prev:
+            parts["hints"] = [
+                *parts["hints"],
+                "This screenshot is auto-cropped to the foreground window. "
+                "Use the cropped image's coordinates (starting at 0,0).",
+            ]
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
@@ -2486,6 +2503,14 @@ class Brain:
                         f"No visible screen change after {cmd.as_written}. "
                         "Verify the target position or try a different control."
                     )
+            elif self.cfg.action_reflex and self._last_mutating_cmd is not None and (changed is not None or moved):
+                from .reflex import reflex_note
+
+                evidence = changed if changed is not None else self.ring.newest()
+                note = reflex_note(self._last_mutating_cmd.as_written, evidence) if evidence is not None else None
+                if note:
+                    self.feedback.append(note)
+                    self._log("action_reflex", command=self._last_mutating_cmd.as_written, seq=evidence.seq)
             self._last_mutating_cmd = None
         return no_change
 

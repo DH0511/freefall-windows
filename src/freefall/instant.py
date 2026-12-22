@@ -47,6 +47,32 @@ MAX_OPEN_CHARS = 60
 PAGE_FRACTION = 0.85  # a page: this much of the frame height, so a little context stays
 MAX_PAGES = 10
 
+# Windows desktop one-turn skills.  These exact, low-ambiguity phrases skip the
+# planner entirely (the normal safety/consent gate still runs on every line).
+_WINDOWS_QUICK = {
+    "打开计算器": ("open", "计算器"), "计算器": ("open", "计算器"),
+    "打开记事本": ("open", "记事本"), "记事本": ("open", "记事本"),
+    "打开文件资源管理器": ("open", "explorer.exe"), "文件资源管理器": ("open", "explorer.exe"),
+    "打开任务管理器": ("open", "taskmgr.exe"), "任务管理器": ("open", "taskmgr.exe"),
+    "打开设置": ("open", "ms-settings:"), "设置": ("open", "ms-settings:"),
+    "打开画图": ("open", "mspaint.exe"), "画图": ("open", "mspaint.exe"),
+    "显示桌面": ("press", ("win", "d")), "回到桌面": ("press", ("win", "d")),
+    "最小化所有窗口": ("press", ("win", "d")),
+    "最大化窗口": ("press", ("win", "up")), "最小化窗口": ("press", ("win", "down")),
+    "复制": ("press", ("control", "c")), "粘贴": ("press", ("control", "v")),
+    "粘贴纯文本": ("press", ("control", "shift", "v")), "剪切": ("press", ("control", "x")),
+    "全选": ("press", ("control", "a")), "选择全部": ("press", ("control", "a")),
+    "保存": ("press", ("control", "s")), "撤销": ("press", ("control", "z")),
+    "重做": ("press", ("control", "y")), "打印": ("press", ("control", "p")),
+    "刷新": ("press", ("control", "r")), "查找": ("press", ("control", "f")),
+    "关闭窗口": ("press", ("alt", "F4")), "关闭当前窗口": ("press", ("alt", "F4")),
+    "返回上一页": ("press", ("alt", "left")), "前进": ("press", ("alt", "right")),
+    "新建标签页": ("press", ("control", "t")), "关闭标签页": ("press", ("control", "w")),
+    "下一个标签页": ("press", ("control", "tab")), "上一个标签页": ("press", ("control", "shift", "tab")),
+    "截图": ("press", ("win", "shift", "s")), "任务视图": ("press", ("win", "tab")),
+    "重命名": ("press", ("F2",)), "全屏": ("press", ("F11",)),
+}
+
 # Words that make a phrase a task for the model rather than an instant command.
 _TASKY = re.compile(
     r"\b(and|then|in|into|on|onto|to|with|for|from|at|about|after|before|until|so|that|which|if)\b|[,;:!?]", re.I
@@ -239,6 +265,9 @@ def match(
     if not s:
         return None
     low = s.lower()
+    if resolve_platform(platform) == "windows" and (quick := _WINDOWS_QUICK.get(low)):
+        kind, value = quick
+        return Intent(kind, keys=value) if kind == "press" else Intent(kind, text=value)
     # Split the verb on any whitespace run, not just a literal space: pasted
     # or dictated text may carry a tab or nonbreaking space after the verb
     # ("press\tcmd+t"), which must not send the command to the model (#422).

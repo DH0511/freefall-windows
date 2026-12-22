@@ -28,6 +28,21 @@ class Mapping:
     @classmethod
     def for_frame(cls, frame: Frame) -> "Mapping":
         d = frame.display or DisplayGeometry(0, 0.0, 0.0, float(frame.width), float(frame.height), 1.0)
+        # Auto-ROI frames carry the rectangle they were cut from. Keep the
+        # origin/scale in full-display space, then make the crop's top-left
+        # pixel the zero coordinate the model writes.
+        view = frame.meta.get("viewport")
+        if view and view.get("full_width") and view.get("full_height"):
+            fw, fh = float(view["full_width"]), float(view["full_height"])
+            return cls(
+                frame.width,
+                frame.height,
+                d.x + view["x"] * d.width_pt / fw,
+                d.y + view["y"] * d.height_pt / fh,
+                d.width_pt * frame.width / fw,
+                d.height_pt * frame.height / fh,
+                d.display_id,
+            )
         return cls(frame.width, frame.height, d.x, d.y, d.width_pt, d.height_pt, d.display_id)
 
     def to_global(self, x: float, y: float) -> tuple[float, float]:

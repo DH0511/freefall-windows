@@ -31,8 +31,10 @@ from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
 from ..brain.prompt import custom_instructions_note
+from ..capture.som import annotate_frame_with_som
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
+from .voice_confirm import voice_confirmation
 
 LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
@@ -40,10 +42,10 @@ Act with tools as soon as the request is clear, even mid-sentence; harmless step
 
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
-    click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
+    click @"target"    double @"target"    move @"target"    scroll @"target" 0 5    press #7
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300{'''
     open "Name or URL" (Windows native open: open "计算器", open "记事本", open "下载", open "https://example.com"; always prefer open "..." instead of pressing win+r or Start search)''' if sys.platform == "win32" else ""}
-  @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
+  @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. The new screenshot has numbered #N badges on controls; use `press #N` (or `type #N "text"`) to act on that exact control directly. Never write pixel coordinates.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
 - find(target): check whether an element exists and where; returns a ref like t1.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
@@ -485,6 +487,19 @@ class LiveAgent:
             if self.backend.prefers_crops and prev is not None and frac < self.crop_below:
                 send, note = self._crop(f, img, box)
                 self.metrics.crops_sent += 1
+            if not note:
+                # Numbered controls on every Live frame: `press #7` is one
+                # element lookup rather than a fresh grounding model call.
+                elements = getattr(self.s, "elements", None)
+                if elements is not None:
+                    try:
+                        table = await elements.wait_for(
+                            f.seq, f.width, f.height, timeout=0.25, display=f.display
+                        )
+                        if table is not None:
+                            send = annotate_frame_with_som(send, table)
+                    except Exception:
+                        pass
             if await self.backend.send_frame(send, note):
                 self.metrics.frames_sent += 1
                 now = self.s.clock.now()
@@ -578,6 +593,19 @@ class LiveAgent:
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
+            if ev.final and getattr(s, "confirm_pending", None):
+                decision = voice_confirmation(ev.text)
+                pending = s.confirm_pending
+                if decision is not None and pending.get("id") in getattr(s, "pending", {}):
+                    s.resolve(pending["id"], decision)
+                    s.confirm_pending = None
+                    await s.emit(
+                        "live.transcript",
+                        role="agent",
+                        text="收到，已允许这一次。" if decision else "好，这一步已取消。",
+                        final=True,
+                    )
+                    return
             if ev.final and self.duplex and is_stop(ev.text):
                 await self._spoken_stop()
         elif ev.kind == "transcript_out":
@@ -753,7 +781,22 @@ class LiveAgent:
             parts.append(resolved[pos:])
             resolved = "".join(parts)
         frame = self.s.ring.newest()
-        p = parse_line(resolved, width=frame.width if frame else None, height=frame.height if frame else None)
+        table = None
+        if "#" in resolved and frame is not None:
+            elements = getattr(self.s, "elements", None)
+            if elements is not None:
+                try:
+                    table = await elements.wait_for(
+                        frame.seq, frame.width, frame.height, timeout=0.4, display=frame.display
+                    )
+                except Exception:
+                    table = None
+        p = parse_line(
+            resolved,
+            width=frame.width if frame else None,
+            height=frame.height if frame else None,
+            elements=table,
+        )
         if isinstance(p, Rejected):
             return None, f"bad line {line!r}: {p.reason}"
         if p is None:

@@ -1140,6 +1140,8 @@ async def _run_async(args, cfg: Config) -> int:
             draw_visible=executor.draw_renderer is not None,
             som_overlay=cfg.som_overlay,
             grounder_zoom=cfg.grounder_zoom,
+            auto_roi=cfg.auto_roi,
+            action_reflex=cfg.action_reflex,
             continuous_watch=not getattr(args, "no_screen_watch", False),
             show_events=not args.quiet,
             guide=guide,

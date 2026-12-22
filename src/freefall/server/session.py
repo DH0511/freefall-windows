@@ -278,6 +278,10 @@ class Session:
         self.serial = 0
         self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
         self.pending = {}
+        # The single live, client-independent safety confirmation (if any).
+        # LiveAgent uses this to accept an explicit *short* spoken answer such
+        # as “确认” or “不对”, while every sentence still goes to the model.
+        self.confirm_pending = None
         self.audio = bytearray()
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
         self.audio_overflow = False
@@ -1039,6 +1043,8 @@ class Session:
                 local_open=bool(local_live and sys.platform == "win32"),
                 som_overlay=cfg.som_overlay,
                 grounder_zoom=cfg.grounder_zoom,
+                auto_roi=cfg.auto_roi,
+                action_reflex=cfg.action_reflex,
                 background=self.mode == "background",
                 private_drive=self.mode == "drive" and self.capture_mode == "app" and bool(self.target_app),
                 # The app streams changed frames for the whole run.  The

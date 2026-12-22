@@ -200,6 +200,12 @@ class Config:
     fps: float = 4.0
     jpeg_quality: int = 70
     change_threshold: float = 1.5  # mean abs diff (0..255) on a small gray thumbnail
+    # Crop the captured frame to the foreground window on Windows before it
+    # reaches the model. Falls back to the full display when no safe crop fits.
+    auto_roi: bool = True
+    # After a Windows action, wait briefly for a visual reaction and tell the
+    # planner when the screen did not answer its action.
+    action_reflex: bool = True
     heartbeat_s: float = 2.0  # keep a frame at least this often even if unchanged
     ring_size: int = 8
     display: int = 0  # 0 = display under the cursor, else CGDirectDisplayID index (1-based)
