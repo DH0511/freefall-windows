@@ -130,6 +130,8 @@ def _load_uia():
         "UIA_IsEnabledPropertyId",
         "UIA_IsOffscreenPropertyId",
         "UIA_BoundingRectanglePropertyId",
+        "UIA_HelpTextPropertyId",
+        "UIA_IsKeyboardFocusablePropertyId",
     ):
         cache.AddProperty(getattr(mod, name))
 
@@ -152,10 +154,12 @@ def _descendants_cached(root, uia, cache, max_depth=8, max_nodes=600):
     """Yield descendants breadth-first with cached properties and a depth cap.
 
     ControlViewWalker follows the same meaningful control tree used by the
-    old FindAll query.  Unlike FindAll, it lets us stop at an offscreen
-    container (its descendants cannot be hit anyway) and skip subtrees below
-    ``max_depth``.  That keeps a browser's thousands of layout nodes from
-    making one UIA call consume the whole action deadline.
+    old FindAll query and lets us stop below ``max_depth`` so one UIA call
+    stays bounded.  Do not prune on ``IsOffscreen``: Chromium can mark the
+    descendants of a perfectly visible webpage (or a visible child inside a
+    scrolled parent) as offscreen.  We would then lose the page's input
+    fields entirely.  The table parser later drops items outside the frame;
+    visitors from other virtual desktops were already excluded by geometry.
     """
     walker = uia.ControlViewWalker
     frontier = [(root, 0)]
@@ -167,15 +171,10 @@ def _descendants_cached(root, uia, cache, max_depth=8, max_nodes=600):
         except Exception:
             child = None
         while child is not None and seen < max_nodes:
-            try:
-                offscreen = bool(child.CachedIsOffscreen)
-            except Exception:
-                offscreen = True
-            if not offscreen:
-                seen += 1
-                yield child
-                if depth + 1 < max_depth:
-                    frontier.append((child, depth + 1))
+            seen += 1
+            yield child
+            if depth + 1 < max_depth:
+                frontier.append((child, depth + 1))
             try:
                 child = walker.GetNextSiblingElementBuildCache(child, cache)
             except Exception:
@@ -230,6 +229,10 @@ def probe_foreground(timeout: float = 4.0) -> dict[str, Any] | None:
                 continue
             automation_id = str(e.CachedAutomationId or "")
             try:
+                help_text = str(e.CachedHelpText or "")
+            except Exception:
+                help_text = ""
+            try:
                 value = e.GetCachedPropertyValue(mod.UIA_ValueValuePropertyId)
                 value = str(value) if value is not None else ""
             except Exception:
@@ -238,6 +241,7 @@ def probe_foreground(timeout: float = 4.0) -> dict[str, Any] | None:
                 "role": role,
                 "name": name,
                 "id": automation_id,
+                "help": help_text,
                 "value": value,
                 "enabled": bool(e.CachedIsEnabled),
                 "x": left, "y": top, "w": right - left, "h": bottom - top,
@@ -317,6 +321,7 @@ class WindowsUIA(ElementStore):
                     # its generic name (macOS AXTitle), so normalize here.
                     "title": name[:200] or None, "id": spaced_id[:200] or None,
                     "value": str(e.get("value") or "")[:200] or None,
+                    "help": str(e.get("help") or "")[:200] or None,
                     "enabled": bool(e.get("enabled", True)),
                     "x": round((int(e["x"]) - ox) * sx),
                     "y": round((int(e["y"]) - oy) * sy),

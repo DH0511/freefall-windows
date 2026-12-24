@@ -47,6 +47,7 @@ ACTIONABLE = {
     "AXDisclosureTriangle",
     "AXTab",
     "AXTextField",
+    "AXEdit",
     "AXTextArea",
     "AXSearchField",
     "AXComboBox",

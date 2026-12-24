@@ -1443,10 +1443,10 @@ SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown
 # and "document" from Windows UIA and Linux AT-SPI). Return in one can send a
 # message, submit a form or post: a chat composer is a text area like any
 # other (dev #353).
-TEXT_INPUT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox", "document"}
+TEXT_INPUT_ROLES = {"AXTextField", "AXEdit", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox", "document"}
 # Single-line inputs, where a search or address field's Return only searches
 # or opens the address. A text area or document is never one of these.
-SINGLE_LINE_ROLES = {"AXTextField", "AXSearchField", "AXComboBox", "field", "combobox"}
+SINGLE_LINE_ROLES = {"AXTextField", "AXEdit", "AXSearchField", "AXComboBox", "field", "combobox"}
 # Browser address bars, by their exact identifier or exact accessible name,
 # never by a word in a label ("Email address" and "Search notes" are form
 # fields): Safari's and Firefox's identifiers, the Chromium browsers' name,
@@ -1709,7 +1709,7 @@ TEXT_VERBS = {"type", "el_type"}
 # fake a text role. AXTextArea is left out (documents, terminals, code
 # editors), and so is AXComboBox (a select-style combo box picks an option,
 # such as Delete, from one typed letter).
-FAST_INPUT_ROLES = {"AXTextField", "AXSearchField"}
+FAST_INPUT_ROLES = {"AXTextField", "AXEdit", "AXSearchField"}
 FAST_VERBS = {"el_press", "el_type"}
 # A fast line goes to the client with `ax_only`: if the field refuses AX
 # focus, the client refuses the line with this error instead of clicking or

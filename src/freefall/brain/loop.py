@@ -135,7 +135,7 @@ BACKGROUND_OPENED = (
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
 # "field" and "combobox": the roles the Rust clients (Windows, Linux) report.
-TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"}
+TEXT_ROLES = {"AXTextField", "AXEdit", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"}
 
 
 def moves_focus(cmd: Command) -> bool:
@@ -1681,6 +1681,7 @@ class Brain:
             and self.recording is not None
             and not self.cfg.dry_run
             and verdict.action in ("allow", "confirm")
+            and not getattr(self, "_defer_recording_ack", False)
         ):
             # Use the same semantic mapping as the server path: element lines
             # already carry their element, a successful left click adopts

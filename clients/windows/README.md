@@ -491,7 +491,8 @@ pwsh clients/windows/packaging/build-msi.ps1 -HostPython python
 ### 0.3.1 Windows optimization checklist
 
 The Windows build now uses an in-process UI Automation reader (cached comtypes
-attributes, bounded TreeWalker traversal with offscreen pruning), native UIA
+attributes, bounded TreeWalker traversal that does not trust Chromium's
+`IsOffscreen` flag for pruning), native UIA
 Invoke/Toggle/Value actions before falling back to pointer clicks, and
 per-display physical-pixel coordinate mapping.  The annotation overlay is
 excluded from capture, is driven over stdin and covers the virtual desktop.
@@ -545,5 +546,19 @@ runtime; WGC occluded-window capture and an installed-build HUD launch were
 also checked. Packaging includes the WebView2 DLLs and `hud_host.ps1`; a
 regression test guards their package-data entries. Final MSI:
 **113,798,773 bytes**, SHA-256
-`04085879F05F5AFC03C1E32057EC6574EBDC73C2818D71E3DDCFCE7F78FB1833`.
+`64367689607BCE66AF9A04ACE9BAE1F2FAE380DAE7B279FEC49C913E55964FC7`.
 No OSWorld re-run was made.
+
+### Chromium / Windows UIA input fix (2026-12-24)
+
+After real-use feedback that Freefall could not locate the message box in
+webpages/dialogs, the Windows UIA reader now exposes `AXEdit` controls (they
+were missing from `ACTIONABLE`, the live text resolver and the safety gate's
+text-input roles), carries `HelpText` as the accessible name for unlabelled
+edits, and keeps descendants that Chromium marks `IsOffscreen` while still
+bounding depth and node count. On a real Chrome test page the element table
+now includes `edit "想说的话"`, `edit "搜索内容"` and `button "发送"`; without
+the fix Chrome could expose only 15–17 chrome/root nodes and none of its
+page inputs. Full Python suite passes after also removing a duplicate server
+routine acknowledgement and making two old platform-specific test assumptions
+portable.

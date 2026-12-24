@@ -54,3 +54,34 @@ def test_foreground_probe_subtracts_the_capture_display_origin(monkeypatch):
     assert (seven["x"], seven["y"], seven["w"], seven["h"]) == (90, 10, 100, 50)
     # The element from the primary display is outside this frame and must go.
     assert not any(e.get("title") == "Other display" for e in store.latest.elements.values())
+
+
+def test_unnamed_windows_edit_is_kept_and_its_help_text_names_it(monkeypatch):
+    """Win32/Chromium inputs arrive as UIA ControlType Edit, often unnamed."""
+    raw = {
+        "screen": [1280, 800],
+        "window": "chat",
+        "elements": [
+            {"role": "Edit", "name": "", "id": "", "help": "输入消息", "value": "",
+             "enabled": True, "x": 100, "y": 700, "w": 500, "h": 60},
+            {"role": "Pane", "name": "message list", "id": "", "value": "",
+             "enabled": True, "x": 100, "y": 100, "w": 500, "h": 600},
+        ],
+    }
+    monkeypatch.setattr(windows_uia, "probe_foreground", lambda: raw)
+    store = windows_uia.WindowsUIA()
+    assert store._fetch(1280, 800)
+    assert store.latest is not None
+    edit = next(e for e in store.latest.elements.values() if e.get("role") == "AXEdit")
+    assert edit["help"] == "输入消息"
+    assert "#1 edit" in "\n".join(store.latest.lines("pixels"))
+
+
+def test_windows_edit_role_is_actionable_and_treated_as_a_text_input():
+    from freefall.elements import ACTIONABLE
+    from freefall.safety.gate import FAST_INPUT_ROLES, SINGLE_LINE_ROLES, TEXT_INPUT_ROLES
+
+    assert "AXEdit" in ACTIONABLE
+    assert {"AXEdit"} <= TEXT_INPUT_ROLES
+    assert {"AXEdit"} <= SINGLE_LINE_ROLES
+    assert {"AXEdit"} <= FAST_INPUT_ROLES

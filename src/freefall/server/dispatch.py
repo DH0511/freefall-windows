@@ -550,9 +550,16 @@ class SessionBrain(Brain):
             await s.emit("computer.safety.started", cmd_id=cmd_id, target=preview, frame_seq=frame.seq)
         else:
             await s.emit("computer.safety.started", cmd_id=cmd_id)
+        # The server path records below after it has resolved a coordinate
+        # click to the actual hit element.  Do not let the Brain base class
+        # record the same acknowledged command a second time: a single press
+        # used to become two identical routine steps.
+        previous_defer = getattr(self, "_defer_recording_ack", False)
+        self._defer_recording_ack = True
         try:
             await super()._dispatch(cmd, timing, frame, assessment, plan)
         finally:
+            self._defer_recording_ack = previous_defer
             if preview and s.sent_cmd_id != cmd_id:
                 # It showed where it would act but never went out (blocked,
                 # declined, stale target, repeat guard, stopped): the client

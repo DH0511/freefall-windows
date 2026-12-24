@@ -1,4 +1,9 @@
-"""The in-process UIA reader must prune offscreen branches and deep trees."""
+"""The in-process UIA reader keeps Chromium-marked offscreen content.
+
+Chromium can mark a visible webpage or a child of a scrolled pane as
+offscreen; pruning those branches used to remove inputs like a chat composer
+from the element table entirely.  Depth and node budgets still bound the walk.
+"""
 
 from freefall.act import windows_uia
 
@@ -35,7 +40,7 @@ def _names(elements):
     return [e.name for e in elements]
 
 
-def test_tree_walk_prunes_offscreen_subtrees_and_depth():
+def test_tree_walk_keeps_offscreen_children_but_honors_depth():
     root = FakeElement("root")
     deep = FakeElement("deep")
     a1 = FakeElement("a1", children=[deep])
@@ -43,12 +48,11 @@ def test_tree_walk_prunes_offscreen_subtrees_and_depth():
     hidden_child = FakeElement("hidden_child")
     hidden = FakeElement("hidden", offscreen=True, children=[hidden_child])
     b = FakeElement("b")
-    uia = FakeUIA({root: [a, hidden, b], a: [a1], a1: [deep]})
+    uia = FakeUIA({root: [a, hidden, b], a: [a1], a1: [deep], hidden: [hidden_child]})
 
     walked = list(windows_uia._descendants_cached(root, uia, object(), max_depth=2))
-    assert _names(walked) == ["a", "b", "a1"]
+    assert _names(walked) == ["a", "hidden", "b", "a1", "hidden_child"]
     assert "deep" not in _names(walked)
-    assert "hidden_child" not in _names(walked)
 
 
 def test_tree_walk_honors_node_budget():

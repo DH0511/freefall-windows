@@ -324,9 +324,14 @@ def test_windows_prompt_teaches_paths_that_type_as_written():
 
 def test_windows_capture_accepts_exclusions_and_single_window_privacy():
     backend = backends.make_backend("auto", ["secret"], "Notepad")
-    assert isinstance(backend, backends.MSSBackend)
-    assert backend._exclude == ("secret",)
-    assert backend._privacy_window == "Notepad"
+    # ``auto`` chooses WGC for a privacy-window session; its fallback still
+    # receives the exclusion list and privacy-window settings for the old
+    # compositor/GDI path.
+    assert backend.name == "wgc"
+    assert backend._window == "Notepad"
+    assert isinstance(backend._fallback, backends.MSSBackend)
+    assert backend._fallback._exclude == ("secret",)
+    assert backend._fallback._privacy_window == "Notepad"
 
 
 def test_cli_dry_run_on_secondary_monitor(monkeypatch, tmp_path, capsys):

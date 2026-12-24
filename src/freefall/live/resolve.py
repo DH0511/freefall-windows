@@ -24,7 +24,7 @@ from ..elements import ElementStore, ElementTable
 from ..providers.base import Message
 from ..types import Frame
 
-TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"}
+TEXT_ROLES = {"AXTextField", "AXEdit", "AXTextArea", "AXSearchField", "AXComboBox"}
 BUTTON_ROLES = {
     "AXButton",
     "AXMenuButton",
