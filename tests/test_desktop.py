@@ -234,6 +234,9 @@ def test_desktop_text_modes_use_run_flags_and_live_uses_a_separate_jsonl(tmp_pat
     ctrl._input_jsonl = tmp_path / "input.jsonl"
     live = ctrl._command(False, privacy_window="notepad")
     assert "--yes-live" in live and "--input-jsonl" in live
+    # -I ignores PYTHONUTF8 in the environment; force UTF-8 so Chinese log
+    # lines do not come back as mojibake in the desktop transcript.
+    assert live[live.index("-X") + 1] == "utf8"
     assert "--tray" not in live
     assert "--privacy-window" in live and "notepad" in live
     drive = ctrl._command(False, mode="drive", text="打开计算器", privacy_window="calc")

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import sys
 import time
@@ -55,6 +56,7 @@ Tools:
     circle @"target" 30    step 1 @"target" "Type here"    label @"target" "This one"    arrow 40 40 @"target"
     answer "a written answer with details"    clear
   @"target" becomes the target's centre. Drawings fade after a few seconds; Esc clears them.
+- paint(points): pick up the real mouse in a drawing app and draw one freehand stroke. `points` is 2-80 [x,y] pairs on the 0-1000 screen grid (0,0 top-left, 1000,1000 bottom-right), in drawing order. It moves to the first point, holds the left button, follows the path, and releases. Pick the pen/brush/colour first with act. Call it again for another stroke. `draw` only shows an instructional overlay; it puts no ink on a canvas.
 - task(op, text): op "delegate" hands long or multi-app jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
 
 Routing rule:
@@ -65,6 +67,7 @@ Routing rule:
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
 
 ACT_LINE_LIMIT = 12
+PAINT_MAX_POINTS = 80
 OUT_RATE = 24_000  # the agent's voice, PCM16 mono, to the client
 # Agent voice counts as still playing this long after its estimated end:
 # the client starts playing a little after the audio arrives here.
@@ -117,6 +120,24 @@ TOOLS = [
                 "lines": {"type": "array", "items": {"type": "string"}, "description": "One draw line per item."}
             },
             "required": ["lines"],
+        },
+    ),
+    ToolSpec(
+        "paint",
+        "Draw one real freehand stroke in a drawing app by moving the mouse with the left button held. "
+        "Pass 2-80 [x,y] points on the 0-1000 screen grid, in order. Select the brush first with act.",
+        {
+            "type": "object",
+            "properties": {
+                "points": {
+                    "type": "array",
+                    "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                    "minItems": 2,
+                    "maxItems": PAINT_MAX_POINTS,
+                    "description": "An ordered freehand path on the 0-1000 grid over the newest screen frame.",
+                }
+            },
+            "required": ["points"],
         },
     ),
     ToolSpec(
@@ -279,6 +300,36 @@ def act_failed(status: str) -> bool:
         kind = outcome.split()[1].rstrip(",") if len(outcome.split()) > 1 else ""
         return kind not in {"done", "pressed"}
     return outcome.startswith(_ACT_FAIL)
+
+
+def paint_points(points: Any, width: int, height: int) -> tuple[list[tuple[int, int]], str | None]:
+    """Validate a model-drawn 0-1000 path and convert it to screenshot pixels."""
+    if not isinstance(points, (list, tuple)):
+        return [], "points must be a list of [x, y] pairs"
+    if not 2 <= len(points) <= PAINT_MAX_POINTS:
+        return [], f"paint needs 2 to {PAINT_MAX_POINTS} [x,y] points (got {len(points)})"
+    path: list[tuple[int, int]] = []
+    for i, point in enumerate(points):
+        if isinstance(point, dict):
+            x, y = point.get("x"), point.get("y")
+        elif isinstance(point, (list, tuple)) and len(point) == 2:
+            x, y = point
+        else:
+            return [], f"point {i} must be an [x, y] pair"
+        if isinstance(x, bool) or isinstance(y, bool):
+            return [], f"point {i} must use numbers"
+        try:
+            x, y = float(x), float(y)
+        except (TypeError, ValueError):
+            return [], f"point {i} must use numbers"
+        if not (math.isfinite(x) and math.isfinite(y)) or not (0 <= x <= 1000 and 0 <= y <= 1000):
+            return [], f"point {i} is outside the 0-1000 screen grid"
+        xy = (round(x * max(0, width - 1) / 1000), round(y * max(0, height - 1) / 1000))
+        if not path or xy != path[-1]:
+            path.append(xy)
+    if len(path) < 2:
+        return [], "points collapse to one location; give at least two distinct points"
+    return path, None
 
 
 class LiveAgent:
@@ -711,6 +762,7 @@ class LiveAgent:
             "say": self.tool_say,
             "task": self.tool_task,
             "draw": self.tool_draw,
+            "paint": self.tool_paint,
         }.get(ev.name)
         try:
             result = await handler(**ev.args) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
@@ -735,6 +787,19 @@ class LiveAgent:
         self.trace.append(
             {"t": round(t0, 3), "ms": round((done - t0) * 1000), "tool": ev.name, "args": ev.args, "result": result}
         )
+        emit = getattr(self.s, "emit", None)
+        if emit is not None:
+            try:
+                await emit(
+                    "live.tool",
+                    name=ev.name,
+                    args=ev.args,
+                    ok=bool(result.get("ok", True)),
+                    ms=round((done - t0) * 1000),
+                    result=result,
+                )
+            except Exception as exc:
+                self.metrics.errors.append(f"tool log: {exc}"[:200])
         await self._reply(ev, result)
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:
@@ -984,6 +1049,44 @@ class LiveAgent:
                 self.denials += 1
         failed = any(o.startswith("busy") or "denied" in o or "error" in o or "not drawn" in o for o in out)
         return {"ok": not failed, "done": out}
+
+    async def tool_paint(self, points: Any = ()) -> dict:
+        """Draw one real freehand stroke in a drawing app with the mouse."""
+        frame = self.s.ring.newest()
+        if frame is None:
+            return {"ok": False, "error": "no screen frame yet: wait for the screen to appear, then paint"}
+        path, err = paint_points(points, frame.width, frame.height)
+        if err:
+            return {"ok": False, "error": err}
+        # Send the hold/move/release sequence through the same safety-gated
+        # command path as act. It is deliberately one raw batch: act's
+        # per-line pointer resolver forbids raw pixel coordinates, but a
+        # freehand stroke needs the intermediate move points.
+        lines = [
+            f"move {path[0][0]} {path[0][1]}",
+            "hold mouse left",
+            *(f"move {x} {y}" for x, y in path[1:]),
+            "release mouse",
+        ]
+        denials = self.denials
+        async with self.act_lock:
+            if self.denials != denials:
+                return {"ok": False, "done": [], "error": QUEUED_AFTER_DENY}
+            out = await self.s.live_act(lines)
+        if any(act_denied(o) for o in out):
+            self.denials += 1
+        failed = next((o for o in out if act_failed(o)), None)
+        if failed is not None or len(out) != len(lines):
+            detail = failed if failed is not None else f"paint stopped after {len(out)} of {len(lines)} commands"
+            return {"ok": False, "error": detail, "done": len(out)}
+        self.last_act_t = self.s.clock.now()
+        mark = getattr(self, "_after_act_frame", None)
+        if mark is not None:
+            mark.clear()
+            if getattr(self, "loops", None):
+                wait = max(0.25, min(1.25, 1.2 * self.frame_gap()))
+                await self._wait_for_after_act_frame(wait)
+        return {"ok": True, "points": len(path)}
 
     async def tool_check(self, question: str = "") -> dict:
         if self.last_act_t is not None:

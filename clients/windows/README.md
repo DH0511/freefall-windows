@@ -546,8 +546,8 @@ runtime; WGC occluded-window capture and an installed-build HUD launch were
 also checked. Packaging includes the WebView2 DLLs, `hud_host.ps1` and `desktop_host.ps1`,
 and prunes unused OpenCV FFmpeg videoio binaries, NumPy test suites and `.pyi`
 stubs; a regression test guards the package-data entries. Final MSI:
-**93,009,885 bytes**, SHA-256
-`F04E1872D382CDB85151A34518F9B06C737DB8FA25FF8D08FE64F4B2BAC1A9A0`.
+**93,013,981 bytes**, SHA-256
+`89E419151EA3C170CABE77CD1B6A9AE04089247A169B166CA5885CC4FCD5FE9B`.
 No OSWorld re-run was made.
 
 ### Chromium / Windows UIA input fix (2026-12-24)
@@ -563,3 +563,43 @@ the fix Chrome could expose only 15–17 chrome/root nodes and none of its
 page inputs. Full Python suite passes after also removing a duplicate server
 routine acknowledgement and making two old platform-specific test assumptions
 portable.
+
+### Live freehand paint and visible tool trace (2026-12-26)
+
+Real-use feedback after a Skydive-style “draw a car” request exposed a gap in
+the Live toolset. `draw` was an instructional overlay only, and the Live prompt
+only had `act` for individual mouse/keyboard commands; it had no reliable way
+to send a continuous freehand stroke. Live now exposes `paint(points)`:
+
+- The model supplies 2–80 `[x, y]` points on the same 0–1000 screen grid used
+  for clicks. The host rejects booleans, non-finite/out-of-range values and
+  paths that collapse to one distinct point, maps the path to the newest
+  frame, and sends `move`, `hold mouse left`, `move …`, `release mouse` as one
+  `live_act` batch. It uses the normal safety gate and `act_lock`, records
+  denials, sets `last_act_t`, and waits for the post-action frame just like
+  `act`. The prompt directs the model to choose a pen/brush/colour first with
+  `act`; `draw` remains annotation-only and puts no ink in a canvas.
+- Every Live tool invocation now emits a compact `live.tool` descriptor with
+  name, arguments, success, duration and result. `live_windows` prints it as
+  `live: tool …`, which enters the desktop recent-lines buffer (and official
+  `--log` telemetry when explicitly enabled); it is a local diagnostic, not
+  an extra cloud upload. The default desktop transcript remains the spoken
+  user/assistant text.
+- Desktop child commands now pass `-X utf8` alongside `-I`. `-I` ignores
+  `PYTHONUTF8`/`PYTHONIOENCODING`, which previously made a GBK console emit
+  mojibake that the desktop decoded as UTF-8 replacements.
+- New `tests/test_live_paint.py` covers grid conversion, validation, exact
+  stroke lines, no-frame and denial paths, truncation and trace/dispatch.
+  Live tool-name assertions include `paint`, and the desktop test checks the
+  UTF-8 flag. Full suite: **5,379 passed, 118 skipped** on Python 3.13 with
+  installed runtime dependencies (an earlier collection failure came from
+  using test-venv's MCP 2.3; the installed runtime's MCP 1.30 runs it).
+  This is unit/integration coverage; no new paid Qwen long task or OSWorld
+  run was made for this change.
+- Rebuilt and installed this change: MSI **93,013,981 bytes**, SHA-256
+  `89E419151EA3C170CABE77CD1B6A9AE04089247A169B166CA5885CC4FCD5FE9B`,
+  product code `{92B88CA9-F681-4F96-8974-75B16473807E}`. The previous
+  `{D6E26BAE-F64B-4686-90C1-704FA5385E18}` uninstalled with rc 0 and the new
+  MSI installed with rc 0. Installed `live/agent.py` SHA-256 matches source;
+  its `TOOLS` list exposes `paint`, and `install/desktop` carry the matching
+  `live.tool` and `-X utf8` changes.

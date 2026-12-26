@@ -172,6 +172,15 @@ async def _run_async(args, cfg) -> int:
                     live = session.live
                     if live is None or not live.awaiting_tools():
                         reply.set()
+        elif kind == "live.tool":
+            # Keep a compact local trail of what the voice model actually did.
+            # This goes into the desktop window's recent-lines buffer and into
+            # the JSONL telemetry (when the user enabled recording).
+            print(
+                f"live: tool {data.get('name')} ok={data.get('ok')} ({data.get('ms')}ms) "
+                f"{str(data.get('args'))[:300]}",
+                flush=True,
+            )
         elif kind == "say":
             print(f"Freefall: {data.get('text') or ''}", flush=True)
             reply.set()

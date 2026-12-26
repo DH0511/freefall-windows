@@ -49,7 +49,7 @@ def test_qwen_webrtc_session_update_is_pcm_with_tools():
     assert s["turn_detection"]["interrupt_response"] is True
     assert s["turn_detection"]["silence_duration_ms"] == 800
     assert s["input_audio_transcription"] == {"model": "qwen3-asr-flash-realtime"}
-    assert {t["name"] for t in s["tools"]} == {"act", "find", "check", "say", "task", "draw"}
+    assert {t["name"] for t in s["tools"]} == {"act", "find", "check", "say", "task", "draw", "paint"}
     assert QwenWebRTCBackend(api_key="k", speak=True).session_update("s", [])["session"]["modalities"] == [
         "text",
         "audio",

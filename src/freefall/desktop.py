@@ -738,7 +738,7 @@ class DesktopController:
         if self._child_argv is not None:
             return list(self._child_argv)
         if mode in {"drive", "guide", "dry-run"}:
-            cmd = [sys.executable, "-I", "-B", "-u", "-m", "freefall.cli", "run"]
+            cmd = [sys.executable, "-I", "-B", "-u", "-X", "utf8", "-m", "freefall.cli", "run"]
             if self.config_path:
                 cmd += ["--config", self.config_path]
             if mode == "drive":
@@ -761,6 +761,8 @@ class DesktopController:
             "-I",
             "-B",
             "-u",
+            "-X",
+            "utf8",
             "-m",
             "freefall.cli",
             "live",
