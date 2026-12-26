@@ -1,5 +1,6 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import base64
 import math
 import os
@@ -168,13 +169,7 @@ class WireGate(SafetyGate):
 
     async def ask(self, cmd, verdict):
         s = self.s
-        if s.local and getattr(s, "local_confirm", False):
-            await s.label("Waiting for you")
-            approved = await terminal_confirm(cmd, verdict)
-            await s.label("Working")
-            return approved
         key = uuid.uuid4().hex
-        await s.label("Waiting for you")
         # A floor on the target names what the line lands on: `press space
         # (button "Delete selected")`, `press #2 (button "OK" in dialog ...)`.
         target = (
@@ -183,6 +178,30 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
+        if s.local and getattr(s, "local_confirm", False):
+            await s.label("Waiting for you")
+            voice_fut = s.pending[key] = asyncio.get_running_loop().create_future()
+            s.confirm_pending = {"id": key, "summary": what}
+            term_task = asyncio.create_task(terminal_confirm(cmd, verdict))
+            approved = False
+            try:
+                done, _ = await asyncio.wait(
+                    {term_task, voice_fut}, timeout=60, return_when=asyncio.FIRST_COMPLETED
+                )
+                if voice_fut in done:
+                    approved = voice_fut.result() is True
+                    print(f"\n[confirm-resolved] {'allow' if approved else 'deny'}", flush=True)
+                elif term_task in done:
+                    approved = term_task.result() is True
+            finally:
+                s.pending.pop(key, None)
+                if (s.confirm_pending or {}).get("id") == key:
+                    s.confirm_pending = None
+                if not term_task.done():
+                    term_task.cancel()
+            await s.label("Working")
+            return approved
+        await s.label("Waiting for you")
         s.confirm_pending = {"id": key, "summary": what}
         try:
             approved = await s.request(
@@ -308,6 +327,11 @@ class WireSink(Executor):
         s.validate_mode(s.mode)
         if stale(cmd, frame, s.ring.newest(), s.clock.now()):
             return ExecResult(cmd, error="stale_target")
+        if cmd.verb == "el_press" and isinstance(cmd.args.get("element"), dict) and cmd.args["element"].get("icon_box"):
+            el = cmd.args["element"]
+            cx = int(el["x"]) + int(el["w"]) // 2
+            cy = int(el["y"]) + int(el["h"]) // 2
+            cmd = Command("click", {"x": cx, "y": cy, "button": "left", "count": 1}, f"click {cx} {cy}", cmd.index)
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
         item = dict(

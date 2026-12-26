@@ -33,6 +33,51 @@ def available() -> bool:
     )
 
 
+def desktop_available() -> bool:
+    """Whether the bundled native WebView2 main desktop host is available."""
+    return available() and (_asset_dir() / "desktop_host.ps1").is_file()
+
+
+def start_desktop_host(
+    url: str,
+    log_path: str | os.PathLike[str] | None = None,
+    *,
+    icon_path: str | os.PathLike[str] | None = None,
+) -> subprocess.Popen[bytes]:
+    """Launch the native dark-titlebar WebView2 window for the main desktop UI."""
+    if not desktop_available():
+        raise RuntimeError("bundled WebView2 desktop host files are missing on this platform")
+    directory = _asset_dir()
+    if log_path is None:
+        root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".freefall") / "Freefall"
+        root.mkdir(parents=True, exist_ok=True)
+        log_path = root / "desktop_webview.log"
+    argv = [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-STA",
+        "-File",
+        str(directory / "desktop_host.ps1"),
+        "-Url",
+        url,
+    ]
+    if icon_path:
+        argv += ["-IconPath", str(icon_path)]
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    with open(log_path, "ab") as log:
+        return subprocess.Popen(
+            argv,
+            cwd=str(directory),
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+            creationflags=flags,
+        )
+
+
 def start_hud(url: str, log_path: str | os.PathLike[str] | None = None) -> subprocess.Popen[bytes]:
     """Launch the native HUD process for ``url`` and return it.
 
@@ -49,8 +94,7 @@ def start_hud(url: str, log_path: str | os.PathLike[str] | None = None) -> subpr
         root.mkdir(parents=True, exist_ok=True)
         log_path = root / "hud.log"
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    log = open(log_path, "ab")
-    try:
+    with open(log_path, "ab") as log:
         return subprocess.Popen(
             [
                 "powershell.exe",
@@ -70,9 +114,6 @@ def start_hud(url: str, log_path: str | os.PathLike[str] | None = None) -> subpr
             stderr=log,
             creationflags=flags,
         )
-    except Exception:
-        log.close()
-        raise
 
 
 def stop_hud(proc: subprocess.Popen[bytes] | None) -> None:
@@ -105,7 +146,7 @@ _HUD_PAGE = r"""<!doctype html>
 body{background:radial-gradient(360px 150px at 86% 0,#1c395d 0,transparent 70%),#0b1422;color:var(--text);font:13px/1.35 "Segoe UI","Microsoft YaHei",sans-serif}
 .card{height:100%;border:1px solid #365472;border-radius:16px;padding:12px 15px 11px;background:linear-gradient(155deg,#101e31ee,#0a1220f6);box-shadow:0 12px 40px #0008, inset 0 1px #b9d7ff18;position:relative;overflow:hidden}
 .card:after{content:"";position:absolute;right:-40px;top:-55px;width:150px;height:150px;border-radius:50%;background:#63a6ff13;pointer-events:none}
-header{display:flex;align-items:center;gap:7px;color:#9dc2e9;font-size:10px;font-weight:700;letter-spacing:.13em}
+header{display:flex;align-items:center;gap:7px;color:#9dc2e9;font-size:10px;font-weight:700;letter-spacing:.13em;cursor:move;user-select:none}
 .leaf{width:18px;height:18px;border-radius:6px;display:grid;place-items:center;background:linear-gradient(135deg,#4e98ff,#8660ff);color:#fff;font-weight:800;letter-spacing:0}
 .spacer{flex:1}.close{border:0;background:#ffffff12;color:#b9cbe1;border-radius:6px;width:20px;height:20px;line-height:17px;font-size:15px;cursor:pointer}.close:hover{background:#ffffff24;color:#fff}
 .main{display:flex;align-items:center;gap:8px;margin-top:6px}.dot{width:8px;height:8px;border-radius:50%;background:#667a91;flex:none}
@@ -149,6 +190,7 @@ async function refresh(){
 }
 setInterval(refresh,500);refresh();
 $('close').addEventListener('click',()=>window.chrome.webview.postMessage('close'));
+document.querySelector('header').addEventListener('mousedown',e=>{if(e.button===0&&!e.target.closest('#close'))window.chrome.webview.postMessage('drag')});
 window.chrome.webview.postMessage('ready');
 </script></body></html>
 """

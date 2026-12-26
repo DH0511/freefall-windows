@@ -20,7 +20,11 @@ def test_hud_page_is_self_contained_and_polls_state():
     assert "confirming" in page and "等你确认" in page
     assert "setInterval(refresh,500)" in page
     assert "window.chrome.webview.postMessage('close')" in page
+    assert "window.chrome.webview.postMessage('drag')" in page
     assert "Esc ×2" in page and "Ctrl+Alt+Shift+Q" in page
+    host_ps = (hud._asset_dir() / "hud_host.ps1").read_text(encoding="utf-8")
+    assert "SetWindowDisplayAffinity" in host_ps and "0x11" in host_ps
+    assert "ReleaseCapture" in host_ps
 
 
 def test_hud_assets_are_bundled_and_desktop_page_has_the_button():

@@ -142,6 +142,19 @@ class Executor:
                 cx = int(el["x"]) + int(el["w"]) // 2
                 cy = int(el["y"]) + int(el["h"]) // 2
                 mapping = Mapping.for_frame(frame)
+                if self.live and sys.platform == "win32" and self.privacy_window:
+                    from .windows_uia import ensure_privacy_target_ready
+
+                    gx, gy = mapping.to_global(cx, cy)
+                    occ_err = await asyncio.to_thread(
+                        ensure_privacy_target_ready,
+                        self.privacy_window,
+                        (round(gx), round(gy)),
+                        background=self.background,
+                    )
+                    if occ_err:
+                        res.error = occ_err
+                        return res
                 click_cmd = Command("click", {"x": cx, "y": cy}, f"click {cx} {cy}", cmd.index)
                 res.events = plan_events(click_cmd, mapping, deepcopy(self.held))
                 if cmd.verb == "el_type":
@@ -199,6 +212,25 @@ class Executor:
         if cmd.verb not in INPUT_VERBS:
             res.posted_t = self.clock.now()
             return res
+        if (
+            cmd.verb == "scroll"
+            and self.live
+            and self.uia is not None
+            and self.privacy_window
+            and hasattr(self.uia, "native_scroll")
+        ):
+            try:
+                s_status = await asyncio.to_thread(
+                    self.uia.native_scroll, int(cmd.args.get("dx", 0)), int(cmd.args.get("dy", 0))
+                )
+            except Exception:
+                s_status = "unsupported"
+            if s_status == "ok":
+                res.posted_t = self.clock.now()
+                res.injected = True
+                if self.action_pause_s:
+                    await asyncio.sleep(self.action_pause_s)
+                return res
         limit = getattr(self.backend, "max_type_chars", None)
         if cmd.verb == "type" and limit is not None:
             # A backend that types one character at a time (Windows, public
@@ -210,6 +242,27 @@ class Executor:
                 return res
         try:
             mapping = Mapping.for_frame(frame) if frame is not None else None
+            if (
+                self.live
+                and sys.platform == "win32"
+                and self.privacy_window
+                and cmd.verb != "wait"
+            ):
+                from .windows_uia import ensure_privacy_target_ready
+
+                screen_pt = None
+                if mapping is not None and "x" in cmd.args and "y" in cmd.args:
+                    gx, gy = mapping.to_global(cmd.args["x"], cmd.args["y"])
+                    screen_pt = (round(gx), round(gy))
+                occ_err = await asyncio.to_thread(
+                    ensure_privacy_target_ready,
+                    self.privacy_window,
+                    screen_pt,
+                    background=self.background,
+                )
+                if occ_err:
+                    res.error = occ_err
+                    return res
             res.events = plan_events(cmd, mapping, deepcopy(self.held))
         except Exception as exc:
             res.error = str(exc)

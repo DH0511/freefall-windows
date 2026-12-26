@@ -315,6 +315,9 @@ class Config:
     # Draw the element-table #N badges onto a private copy of the planner
     # screenshot.  The captured frame, ring and visible screen are untouched.
     som_overlay: bool = True
+    # Supplement the UIA element table with OpenCV-detected unlabeled icon
+    # hotspots so custom-drawn/canvas toolbars also receive #N badges.
+    icon_boxes: bool = True
     # After a coarse full-frame grounder point, refine it on a 2x crop.
     grounder_zoom: bool = True
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers

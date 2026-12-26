@@ -265,6 +265,34 @@ class WindowsOverlay:
             except Exception:
                 pass
 
+    def _adapt_from_viewport(self, before_ids: set[int], frame: Any) -> None:
+        """Restore coordinates drawn on an Auto-ROI crop back to full-frame fractions."""
+        meta = getattr(frame, "meta", None)
+        view = meta.get("viewport") if isinstance(meta, dict) else None
+        if not isinstance(view, dict):
+            return
+        full_w = float(view.get("full_width") or 0)
+        full_h = float(view.get("full_height") or 0)
+        if full_w <= 0 or full_h <= 0:
+            return
+        ox = float(view.get("x") or 0)
+        oy = float(view.get("y") or 0)
+        vw = float(view.get("width") or getattr(frame, "width", full_w) or full_w)
+        vh = float(view.get("height") or getattr(frame, "height", full_h) or full_h)
+        for s in self._shapes:
+            if id(s) in before_ids:
+                continue
+            for key in ("x", "x1", "x2"):
+                if key in s:
+                    s[key] = (ox + float(s[key]) * vw) / full_w
+            for key in ("y", "y1", "y2"):
+                if key in s:
+                    s[key] = (oy + float(s[key]) * vh) / full_h
+            if "w" in s:
+                s["w"] = float(s["w"]) * vw / full_w
+            if "h" in s:
+                s["h"] = float(s["h"]) * vh / full_h
+
     def _adapt_to_virtual(self, before_ids: set[int], display: Any) -> None:
         """Turn frame fractions into fractions of the virtual desktop.
 
@@ -297,8 +325,23 @@ class WindowsOverlay:
                 s["h"] = float(s["h"]) * sh / vh
 
     def _erase_bounds(
-        self, x: float, y: float, w: float, h: float, fw: float, fh: float, display: Any
+        self,
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        fw: float,
+        fh: float,
+        display: Any,
+        viewport: dict[str, Any] | None = None,
     ) -> tuple[float, float, float, float]:
+        if isinstance(viewport, dict):
+            full_w = float(viewport.get("full_width") or 0)
+            full_h = float(viewport.get("full_height") or 0)
+            if full_w > 0 and full_h > 0:
+                x = float(viewport.get("x") or 0) + x
+                y = float(viewport.get("y") or 0) + y
+                fw, fh = full_w, full_h
         rx, ry, rw, rh = x / fw, y / fh, w / fw, h / fh
         if display is not None and sys.platform == "win32":
             u = ctypes.windll.user32
@@ -333,8 +376,10 @@ class WindowsOverlay:
                 self._shapes = [s for s in self._shapes if s.get("id") != a["id"]]
             else:
                 x, y, w, h = (float(a.get(k, 0)) for k in ("x", "y", "w", "h"))
+                meta = getattr(frame, "meta", None)
+                view = meta.get("viewport") if isinstance(meta, dict) else None
                 ex0, ey0, ex1, ey1 = self._erase_bounds(
-                    x, y, w, h, fw, fh, getattr(frame, "display", None)
+                    x, y, w, h, fw, fh, getattr(frame, "display", None), view
                 )
                 self._shapes = [s for s in self._shapes if not (
                     ex0 <= float(s.get("x", s.get("x1", -1e9))) <= ex1 and
@@ -431,5 +476,6 @@ class WindowsOverlay:
                 x, y = nx, ny
         else:
             return None
+        self._adapt_from_viewport(before_ids, frame)
         self._adapt_to_virtual(before_ids, getattr(frame, "display", None))
         self._ensure(); self._write(); return None

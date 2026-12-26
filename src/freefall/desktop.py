@@ -258,6 +258,7 @@ class DesktopController:
         self._routine_file = (
             Path(self._config.get("data_dir") or (Path.home() / ".freefall")) / "routines.json"
         )
+        self._demo_recorder: Any = None
 
     # ------------------------------------------------------------------
     # harmless reads
@@ -276,9 +277,17 @@ class DesktopController:
             try:
                 from .skills import listing as routine_listing
 
-                routines = routine_listing(self._routine_file)
+                routines = routine_listing(self._routine_file, include_meta=True)
             except Exception:
                 routines = []
+            demo = None
+            if self._demo_recorder is not None and getattr(self._demo_recorder, "active", False):
+                demo = {
+                    "name": self._demo_recorder.name,
+                    "steps": self._demo_recorder.step_count(),
+                    "preview": self._demo_recorder.preview_labels(),
+                    "parameterize_input": self._demo_recorder.parameterize_input,
+                }
             return {
                 "phase": self._phase,
                 "status": self._status,
@@ -297,6 +306,7 @@ class DesktopController:
                 ),
                 "recent": self._recent[-10:],
                 "routines": routines,
+                "demo_recording": demo,
             }
 
     # ------------------------------------------------------------------
@@ -588,6 +598,81 @@ class DesktopController:
             return False, str(exc)
         return (True, "") if removed else (False, "技能库里没有这个名字。")
 
+    def start_demo_recording(
+        self,
+        name: str,
+        *,
+        privacy_window: str = "",
+        parameterize_input: bool = True,
+        recorder_factory: Any = None,
+    ) -> tuple[bool, str]:
+        """Begin passive human-demonstration recording ('watch me do it once')."""
+        from .demo_recorder import DemoRecorder
+        from .skills import RoutineLibraryError, _checked_name
+
+        try:
+            checked = _checked_name(name)
+        except RoutineLibraryError as exc:
+            return False, f"请先输入有效的技能名称：{exc}"
+        with self._lock:
+            if self._phase in _ACTIVE:
+                return False, "请先停止当前任务或对话，再开始人工录制。"
+            if self._demo_recorder is not None and getattr(self._demo_recorder, "active", False):
+                return False, "已经在录制人工操作了。"
+            factory = recorder_factory or DemoRecorder
+            rec = factory(
+                checked,
+                target=str(privacy_window or "").strip() or "Windows desktop",
+                parameterize_input=bool(parameterize_input),
+            )
+            ok, err = rec.start()
+            if not ok:
+                return False, err
+            self._demo_recorder = rec
+            self._error = ""
+            self._status = f"正在录制示教「{checked}」：请直接在目标软件里点击和输入，做完点「完成录制」。"
+        if self._manage_focus:
+            try:
+                from .act.windows_focus import capture_target_window, yield_desktop_window
+
+                target = capture_target_window()
+                yield_desktop_window(target)
+            except Exception:
+                pass
+        return True, ""
+
+    def stop_demo_recording(self, *, save_it: bool = True) -> tuple[bool, str]:
+        """Finish or cancel an active human-demonstration recording."""
+        from .skills import RoutineLibraryError, save
+        from .tasks.routines import RoutineError
+
+        with self._lock:
+            rec = self._demo_recorder
+            self._demo_recorder = None
+        if rec is None:
+            return False, "当前没有正在进行的示教录制。"
+        if not save_it:
+            try:
+                rec.cancel()
+            except Exception:
+                pass
+            with self._lock:
+                self._status = "已取消人工示教录制。"
+            return True, ""
+        try:
+            routine = rec.finish()
+            save(self._routine_file, rec.name, routine)
+        except (RoutineError, RoutineLibraryError, ValueError) as exc:
+            with self._lock:
+                self._error = str(exc)
+                self._status = self._error
+            return False, str(exc)
+        with self._lock:
+            self._error = ""
+            slot_hint = "（含 {input} 参数槽位）" if routine.has_input_slot else ""
+            self._status = f"技能「{rec.name}」已保存（{len(routine.steps)} 步{slot_hint}），点击技能即可回放。"
+        return True, ""
+
     def send_text(self, text: str, *, consent: bool = False) -> tuple[bool, str]:
         """Send a typed message to the live conversation (or start a text task)."""
         text = str(text or "").strip()
@@ -615,7 +700,13 @@ class DesktopController:
     def shutdown(self) -> None:
         """Stop a session (gracefully, then by force) when the window goes away."""
         with self._lock:
+            rec, self._demo_recorder = self._demo_recorder, None
             proc = self._proc
+        if rec is not None:
+            try:
+                rec.cancel()
+            except Exception:
+                pass
         if proc is None:
             return
         self.stop()
@@ -712,6 +803,19 @@ class DesktopController:
         with self._lock:
             self._recent.append(text[:1600])
             self._recent = self._recent[-60:]
+            if text.startswith("[confirm-resolved]"):
+                allowed = "allow" in text.lower()
+                target_hwnd = (self._confirm or {}).get("target_hwnd") or self._target_hwnd
+                self._confirm = None
+                self._status = "语音已允许，正在执行…" if allowed else "语音已取消这一步。"
+                if allowed and self._manage_focus and target_hwnd:
+                    try:
+                        from .act.windows_focus import yield_desktop_window
+
+                        yield_desktop_window(target_hwnd)
+                    except Exception:
+                        pass
+                return
             if text.startswith("You:"):
                 body = text[4:].strip()
                 if body:
@@ -1012,6 +1116,14 @@ class _Handler(BaseHTTPRequestHandler):
             )
         elif path == "/api/routine/delete":
             ok, error = ctrl.delete_routine(str(data.get("name") or ""))
+        elif path == "/api/routine/record/start":
+            ok, error = ctrl.start_demo_recording(
+                str(data.get("name") or ""),
+                privacy_window=str(data.get("privacy_window") or ""),
+                parameterize_input=bool(data.get("parameterize_input", True)),
+            )
+        elif path == "/api/routine/record/stop":
+            ok, error = ctrl.stop_demo_recording(save_it=bool(data.get("save", True)))
         elif path == "/api/send_text":
             ok, error = ctrl.send_text(
                 str(data.get("text") or ""), consent=bool(data.get("consent"))
@@ -1080,8 +1192,8 @@ def _find_browser() -> str | None:
     return None
 
 
-def launch_desktop_window(url: str) -> subprocess.Popen[bytes] | None:
-    """Open the loopback UI in a standalone-app-looking Chromium window."""
+def _launch_browser_window(url: str) -> subprocess.Popen[bytes] | None:
+    """Fallback: open the loopback UI in a standalone Chromium --app window."""
     browser = _find_browser()
     if browser is None:
         webbrowser.open(url)
@@ -1107,6 +1219,19 @@ def launch_desktop_window(url: str) -> subprocess.Popen[bytes] | None:
     except OSError:
         webbrowser.open(url)
         return None
+
+
+def launch_desktop_window(url: str) -> subprocess.Popen[bytes] | None:
+    """Open the loopback UI in the bundled native WebView2 host (or fallback browser)."""
+    if not os.environ.get("FREEFALL_DESKTOP_BROWSER") and os.environ.get("FREEFALL_NO_WEBVIEW2") != "1":
+        try:
+            from .hud import desktop_available, start_desktop_host
+
+            if desktop_available():
+                return start_desktop_host(url)
+        except Exception:
+            pass
+    return _launch_browser_window(url)
 
 
 def serve_desktop(
@@ -1153,8 +1278,17 @@ def serve_desktop(
     proc = launch_desktop_window(url) if open_window else None
     try:
         if proc is not None:
-            while proc.poll() is None and not stop_event.is_set():
-                time.sleep(0.25)
+            while not stop_event.is_set():
+                rc = proc.poll()
+                if rc is None:
+                    time.sleep(0.25)
+                    continue
+                if rc == 72 and open_window:
+                    # WebView2 runtime unavailable on this OS: seamlessly fall back once.
+                    proc = _launch_browser_window(url)
+                    if proc is not None:
+                        continue
+                break
         else:
             # --no-window is useful to inspect/log the local URL.  It is also
             # the fallback if every Chromium browser is missing.
@@ -1225,7 +1359,7 @@ button.secondary{border:1px solid #38516f;border-radius:11px;padding:11px 20px;c
 .badge{display:inline-block;font-size:11px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;color:#f0bd6d;background:#3b2e17;border:1px solid #67512a;border-radius:99px;padding:3px 11px}.card h3{font-size:23px;margin:14px 0 8px}.card p{color:var(--muted);margin:0 0 15px;font-size:13.5px}
 .confirm-text{background:#101923;border:1px solid #32455d;border-radius:10px;padding:15px 16px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:15px;line-height:1.6}
 .cardbtns{display:flex;gap:11px;margin-top:19px}.allow{border:0;border-radius:10px;background:#2f9b74;color:#fff;font-weight:700;padding:11px 21px;cursor:pointer;font-size:15px}.deny{border:1px solid #4f5a6b;border-radius:10px;background:#222b39;color:#d8e1ec;font-weight:600;padding:11px 20px;cursor:pointer;font-size:15px}.allow:disabled,.deny:disabled{opacity:.5}.count{color:#a6b6cb;font-size:13px;margin-left:auto;align-self:center}
-.modes{display:flex;gap:8px;flex-wrap:wrap;margin:17px 0 4px}.mode{border:1px solid #2e425c;border-radius:9px;padding:7px 10px;background:#111c2b;color:var(--muted);font-size:12.5px;cursor:pointer}.mode.on{border-color:#4b91f7;background:#1b3150;color:#eaf3ff}.mode input{display:none}.hudrow{display:flex;justify-content:flex-end;margin:-4px 0 0}.hudrow button{padding:6px 12px;font-size:12.5px}
+.modes{display:flex;gap:8px;flex-wrap:wrap;margin:17px 0 4px}.mode{border:1px solid #2e425c;border-radius:9px;padding:7px 10px;background:#111c2b;color:var(--muted);font-size:12.5px;cursor:pointer}.mode.on{border-color:#4b91f7;background:#1b3150;color:#eaf3ff}.mode input{display:none}.hudrow{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin:-4px 0 0}.hudrow button{padding:6px 12px;font-size:12.5px}.hudrow button.active{border-color:#4b91f7;background:#1b3150;color:#eaf3ff}
 .scope{display:flex;gap:8px;align-items:center;padding:12px 22px 0;color:var(--muted);font-size:12.5px}.scope select{max-width:260px;background:#172233;color:var(--text);border:1px solid #344861;border-radius:7px;padding:5px 8px}
 .modelpanel{margin-top:16px;border:1px solid #294464;border-radius:16px;background:linear-gradient(135deg,#12243a,#111a28);box-shadow:0 16px 38px #00000022;overflow:hidden}
 .modelhead{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;padding:14px 22px 0}.modelhead .eyebrow{color:#9ac9ff}.modelhead h3{font-size:14px;margin:0}.modelhead .mini{font-size:12px;color:var(--muted)}
@@ -1241,6 +1375,9 @@ button.secondary{border:1px solid #38516f;border-radius:11px;padding:11px 20px;c
 .composer{display:flex;gap:8px;padding:0 22px 18px}.composer input{flex:1;min-width:0;border:1px solid #344861;border-radius:9px;padding:10px 12px;background:#0e1826;color:var(--text);font:inherit}.composer button{padding:9px 15px;font-size:13px}
 .playground{margin:14px 0 0;border:1px solid #31513f;border-radius:14px;background:linear-gradient(135deg,#10251d,#111a24);padding:12px 18px}.playground summary{cursor:pointer;font-weight:700;color:#c9f5da}.playground .mini{display:block;margin:6px 0 10px;color:var(--muted);font-size:12px}.playground .quests{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.playground button{border:1px solid #3f7359;border-radius:9px;background:#173326;color:#dff7e9;padding:9px 11px;text-align:left;cursor:pointer;font:12.5px inherit}.playground button:hover{border-color:#72d6a3}.playground button b{display:block;color:#7de1ad;font-size:11px;margin-bottom:3px}
 .ollamachoices{display:flex;flex-wrap:wrap;gap:8px;padding:0 22px 16px}.ollamachoices button{border:1px solid #3b6a88;border-radius:8px;background:#122638;color:#d8edf9;padding:7px 11px;cursor:pointer;font:12px "Segoe UI",sans-serif}.ollamachoices button:hover{border-color:#70b7dd}
+.routinelist{display:flex;flex-direction:column;gap:8px;padding:10px 22px 12px}.routinerow{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.routinerow .slotinput{width:155px;background:#0d1b2a;color:#deebfb;border:1px solid #365677;border-radius:8px;padding:7px 9px;font:12.5px "Segoe UI",sans-serif}
+.demobar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;padding:0 22px 14px}.demobar .recbtn{border-color:#4b795e;background:#153126;color:#c9f5da}.demobar .recbtn:hover:not(:disabled){background:#1c4132}.demostatus{font-size:12px;color:#8fd8bd}
+body.docked .shell{grid-template-columns:1fr}body.docked .rail{display:none}body.docked .main{padding:18px 16px 24px}body.docked h2#statusTitle{font-size:22px}body.docked .modelgrid{grid-template-columns:1fr}body.docked .playground .quests{grid-template-columns:1fr}
 @media(max-width:760px){.shell{grid-template-columns:1fr}.rail{border-right:0;border-bottom:1px solid var(--line);padding:18px 22px;gap:12px}.steps,.hintbox,.shortcuts{display:none}.main{padding:22px 18px}.top{gap:10px}h2#statusTitle{font-size:24px}.timer{display:none}.transcript{max-height:46vh}.modelgrid{grid-template-columns:1fr}}
 </style>
 </head>
@@ -1268,7 +1405,7 @@ button.secondary{border:1px solid #38516f;border-radius:11px;padding:11px 20px;c
       <label class="mode"><input type="radio" name="mode" value="guide">屏幕画框教学</label>
       <label class="mode"><input type="radio" name="mode" value="dry-run">仅规划预演</label>
     </div>
-    <div class="hudrow"><button class="secondary" id="hudButton" type="button" title="原生 WebView2 悬浮小窗：不抢焦点，始终显示当前步骤">打开悬浮小窗</button></div>
+    <div class="hudrow"><button class="secondary" id="dockButton" type="button" title="切换右侧窄栏停靠模式，边看目标软件边指挥">窄栏停靠</button><button class="secondary" id="trayHideButton" type="button" title="最小化收进系统托盘，按 Ctrl+Shift+Space 随时呼出">收进托盘</button><button class="secondary" id="hudButton" type="button" title="原生 WebView2 悬浮小窗：不抢焦点，始终显示当前步骤">打开悬浮小窗</button></div>
     <details class="playground"><summary>新手游乐场 · 点一个任务试试看</summary><span class="mini">不会自动执行：点击只会把任务放进下面的输入框；确认好再按“发送文字”或点“开始实时对话”。确认弹窗和急停照常生效。</span><div class="quests"><button type="button" data-task="打开计算器，计算 7 加 8，告诉我结果。"><b>关卡 1 · 算术</b>打开计算器算 7 + 8</button><button type="button" data-task="打开记事本，输入“你好，Freefall”，不要保存。"><b>关卡 2 · 输入</b>在记事本里写一句话</button><button type="button" data-task="打开文件资源管理器，看看当前文件夹里有什么。"><b>关卡 3 · 观察</b>打开资源管理器看一看</button></div></details>
     <section class="modelpanel" aria-labelledby="modelTitle">
       <div class="modelhead"><span class="eyebrow">MODEL</span><h3 id="modelTitle">模型选择</h3><span class="mini">选好立即保存 · 下次开始对话时生效 · 对话中不能切换</span></div>
@@ -1294,9 +1431,16 @@ button.secondary{border:1px solid #38516f;border-radius:11px;padding:11px 20px;c
       <div class="keyactions"><button class="secondary" id="saveApiKeys" type="button">保存 API 密钥</button><span class="mini" id="keySaveState" aria-live="polite"></span></div>
     </section>
     <section class="modelpanel routinepanel" aria-labelledby="routineTitle">
-      <div class="modelhead"><span class="eyebrow">ROUTINES</span><h3 id="routineTitle">Routine 技能库 · 做一遍就学会</h3><span class="mini">只回放成功过的可见控件步骤 · 界面变了会退回规划，不盲点</span></div>
+      <div class="modelhead"><span class="eyebrow">ROUTINES</span><h3 id="routineTitle">Routine 技能库 · 做一遍就学会</h3><span class="mini">支持人工示教录制与 {input} 参数槽位 · 小模型 0 失误回放</span></div>
       <div id="routineList" class="routinelist"></div>
-      <div class="keyactions"><label><input type="checkbox" id="saveRoutine"> 完成后，把这次成功任务存成技能</label><input id="routineName" type="text" maxlength="80" autocomplete="off" placeholder="技能名，例如：打开计算器算账"></div>
+      <div class="keyactions" style="flex-wrap:wrap"><label><input type="checkbox" id="saveRoutine"> 自动操作完成后存为技能</label><input id="routineName" class="keyinput" style="max-width:240px" type="text" maxlength="80" autocomplete="off" placeholder="技能名，例如：站内搜索"></div>
+      <div class="demobar">
+        <button class="secondary recbtn" id="recordDemoBtn" type="button">录制我的操作（看我做一遍）</button>
+        <button class="allow" id="finishDemoBtn" type="button" style="display:none;padding:8px 15px;font-size:13px">完成并保存技能</button>
+        <button class="secondary" id="cancelDemoBtn" type="button" style="display:none;padding:8px 14px;font-size:13px">取消录制</button>
+        <label class="mini" style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="demoParam" checked> 输入设为 <code>{input}</code> 参数</label>
+        <span class="demostatus" id="demoStatus" aria-live="polite"></span>
+      </div>
     </section>
     <section class="panel" aria-label="开始实时对话">
       <div class="scope"><label for="privacy">操作窗口</label><select id="privacy"><option value="">整个屏幕</option></select></div>
@@ -1326,6 +1470,14 @@ button.secondary{border:1px solid #38516f;border-radius:11px;padding:11px 20px;c
     <p>Freefall 想在你的电脑上做这件事。你同意后它才会执行。</p>
     <div class="confirm-text" id="confirmText"></div>
     <div class="cardbtns"><button class="allow" id="allow" type="button">允许一次</button><button class="deny" id="deny" type="button">拒绝</button><span class="count" id="count"></span></div>
+  </div>
+</div>
+<div id="closeOverlay" class="overlay hidden">
+  <div class="card" role="dialog" aria-modal="true" aria-labelledby="closeTitle">
+    <span class="badge">关闭窗口</span><h3 id="closeTitle">要最小化到托盘，还是彻底退出？</h3>
+    <p>收进系统托盘后，Freefall 会保持待命，随时可按 <kbd>Ctrl+Shift+Space</kbd> 或点击托盘图标秒级呼出。</p>
+    <label class="minor" style="display:flex;align-items:center;gap:8px;color:var(--muted);font-size:13px;cursor:pointer"><input type="checkbox" id="rememberClose"> 记住我的选择（下次点 × 直接执行）</label>
+    <div class="cardbtns"><button class="allow" id="closeToTray" type="button">最小化到托盘</button><button class="deny" id="closeExit" type="button">彻底退出</button><button class="secondary" id="closeCancel" type="button">取消</button></div>
   </div>
 </div>
 <script>
@@ -1370,7 +1522,8 @@ function fillApiKeyState(s){
 }
 function render(s){
  latest=s;
- document.body.className='phase-'+(s.phase||'idle');
+ const wasDocked=document.body.classList.contains('docked');
+ document.body.className='phase-'+(s.phase||'idle')+(wasDocked?' docked':'');
  const titles={idle:'待命',starting:'正在连接…',live:(s.mode==='live'?'正在实时对话':'正在执行任务'),stopping:'正在停止…',error:'需要注意'};
  $('statusTitle').innerHTML='';
  const dot=document.createElement('span');dot.className='dot';$('statusTitle').append(dot);
@@ -1383,19 +1536,45 @@ function render(s){
  fillModelPicker(s);
  fillApiKeyState(s);
  {
+  const demo=s.demo_recording;
   const box=$('routineList'); if(box){
-   box.innerHTML='';
-   if(!(s.routines||[]).length){const emp=document.createElement('span');emp.className='mini';emp.textContent='还没有保存的技能。';box.append(emp)}
-   for(const r of (s.routines||[])){
-    const row=document.createElement('div');row.className='routinerow';
-    const run=document.createElement('button');run.type='button';run.className='secondary';run.textContent=r.name+' · '+r.steps+' 步';run.disabled=active;
-    run.addEventListener('click',()=>{const inp=document.querySelector('input[name="mode"][value="drive"]');if(inp){inp.checked=true;updateMode()}$('taskText').value='run '+r.name;$('taskText').focus();$('taskText').scrollIntoView({block:'center',behavior:'smooth'})});
-    const del=document.createElement('button');del.type='button';del.className='secondary';del.textContent='删除';del.disabled=active;
-    del.addEventListener('click',async()=>{try{await api('/api/routine/delete',{method:'POST',body:{name:r.name}});showError('')}catch(e){showError(e.message)}refresh(true)});
-    row.append(run,del);box.append(row);
+   const sig=JSON.stringify(s.routines||[])+'|'+active+'|'+!!demo;
+   if(box.dataset.sig!==sig){
+    box.dataset.sig=sig;
+    box.innerHTML='';
+    if(!(s.routines||[]).length){const emp=document.createElement('span');emp.className='mini';emp.textContent='还没有保存的技能。填好技能名后可点「录制我的操作」亲手示范一遍。';box.append(emp)}
+    for(const r of (s.routines||[])){
+     const row=document.createElement('div');row.className='routinerow';
+     let slot=null;
+     if(r.accepts_input||r.has_input_slot){
+      slot=document.createElement('input');slot.type='text';slot.className='slotinput';slot.maxLength=40;
+      slot.placeholder=r.has_input_slot?'填入 {input} 参数':'替换输入词（可选）';
+     }
+     const run=document.createElement('button');run.type='button';run.className='secondary';
+     run.textContent=r.name+' · '+r.steps+' 步'+(r.has_input_slot?' · {input}':'');run.disabled=active||!!demo;
+     run.addEventListener('click',()=>{
+      const arg=slot?slot.value.trim():'';
+      if(r.has_input_slot&&!arg){showError('请先在该技能右侧填入 {input} 参数词（不含空格）。');slot.focus();return}
+      const inp=document.querySelector('input[name="mode"][value="drive"]');if(inp){inp.checked=true;updateMode()}
+      $('taskText').value=arg?('run '+r.name+' '+arg):('run '+r.name);
+      $('taskText').focus();$('taskText').scrollIntoView({block:'center',behavior:'smooth'});
+     });
+     const del=document.createElement('button');del.type='button';del.className='secondary';del.textContent='删除';del.disabled=active||!!demo;
+     del.addEventListener('click',async()=>{try{await api('/api/routine/delete',{method:'POST',body:{name:r.name}});showError('')}catch(e){showError(e.message)}refresh(true)});
+     if(slot)row.append(run,slot,del);else row.append(run,del);
+     box.append(row);
+    }
    }
   }
-  if($('saveRoutine')){$('saveRoutine').disabled=active;$('routineName').disabled=active}
+  if($('saveRoutine')){$('saveRoutine').disabled=active||!!demo;$('routineName').disabled=active||!!demo}
+  if($('recordDemoBtn')){
+   $('recordDemoBtn').style.display=demo?'none':'';
+   $('recordDemoBtn').disabled=active;
+   $('finishDemoBtn').style.display=demo?'':'none';
+   $('cancelDemoBtn').style.display=demo?'':'none';
+   $('demoParam').disabled=active||!!demo;
+   $('demoStatus').textContent=demo?('录制中（已捕获 '+demo.steps+' 步'+(demo.preview&&demo.preview.length?'：'+demo.preview.join(' → '):'')+'）'):'';
+  }
  }
  $('start').disabled=active||!!s.config_error;
  $('stop').disabled=!active;
@@ -1482,11 +1661,15 @@ $('ollamaProbe').addEventListener('click',async()=>{
  try{
   const d=await api('/api/ollama');
   if(!d.ok){$('ollamaStatus').textContent=d.error||'没有找到本机 Ollama。'; return}
-  if(!d.models.length){$('ollamaStatus').textContent='Ollama 在运行，但还没有模型。先拉取一个模型（如 qwen3:8b）。'; return}
-  $('ollamaStatus').textContent='发现 '+d.models.length+' 个模型，点一个即保存为任务规划模型：';
+  if(!d.models.length){$('ollamaStatus').textContent='Ollama 在运行，但还没有模型。请拉取带视觉能力的模型（如 qwen3-vl:8b 或 minicpm-v）。'; return}
+  const visionSet=new Set(d.vision_models||[]);
+  $('ollamaStatus').textContent='发现 '+d.models.length+' 个本地模型（看屏规划请选择带“视觉”标记的模型）：';
   for(const name of d.models){
-   const b=document.createElement('button'); b.type='button'; b.textContent=name;
-   b.addEventListener('click',async()=>{try{await api('/api/ollama',{method:'POST',body:{model:name}}); $('ollamaStatus').textContent='已接入本地模型 '+name+'，下次开始对话时生效。'; refresh(true)}catch(e){$('ollamaStatus').textContent=e.message}});
+   const hasVision=visionSet.has(name);
+   const b=document.createElement('button'); b.type='button';
+   b.textContent=hasVision?(name+' · 视觉'):(name+' · 仅文本');
+   if(!hasVision){b.style.opacity='0.6';b.title='该模型不支持传入屏幕截图，仅支持纯文本，建议选择带 VL/Vision 的视觉模型'}
+   b.addEventListener('click',async()=>{try{await api('/api/ollama',{method:'POST',body:{model:name}}); $('ollamaStatus').textContent=(hasVision?'已接入本地视觉模型 ':'已保存模型 ')+name+(hasVision?'，下次开始任务时生效。':'（注意：该模型可能不支持看屏幕截图，建议改用 qwen3-vl:8b）。'); refresh(true)}catch(e){$('ollamaStatus').textContent=e.message}});
    $('ollamaChoices').appendChild(b);
   }
  }catch(e){$('ollamaStatus').textContent=e.message}finally{$('ollamaProbe').disabled=false}
@@ -1504,6 +1687,54 @@ $('saveApiKeys').addEventListener('click',async()=>{
 $('allow').addEventListener('click',async()=>{ $('allow').disabled=true;$('deny').disabled=true;try{await api('/api/confirm',{method:'POST',body:{allow:true}})}catch(e){showError(e.message)}refresh(true)});
 $('deny').addEventListener('click',async()=>{ $('allow').disabled=true;$('deny').disabled=true;try{await api('/api/confirm',{method:'POST',body:{allow:false}})}catch(e){showError(e.message)}refresh(true)});
 if($('hudButton'))$('hudButton').addEventListener('click',async()=>{try{await api('/api/hud',{method:'POST',body:{}});showError('')}catch(e){showError(e.message)}});
+if($('recordDemoBtn'))$('recordDemoBtn').addEventListener('click',async()=>{
+ const name=$('routineName').value.trim();
+ if(!name){showError('请先在上方填写要录制的技能名称。');$('routineName').focus();return}
+ try{
+  await api('/api/routine/record/start',{method:'POST',body:{name,privacy_window:$('privacy').value,parameterize_input:$('demoParam').checked}});
+  showError('');refresh(true);
+ }catch(e){showError(e.message)}
+});
+if($('finishDemoBtn'))$('finishDemoBtn').addEventListener('click',async()=>{
+ try{await api('/api/routine/record/stop',{method:'POST',body:{save:true}});$('routineName').value='';showError('')}
+ catch(e){showError(e.message)}
+ refresh(true);
+});
+if($('cancelDemoBtn'))$('cancelDemoBtn').addEventListener('click',async()=>{
+ try{await api('/api/routine/record/stop',{method:'POST',body:{save:false}});showError('')}
+ catch(e){showError(e.message)}
+ refresh(true);
+});
+const wvHost=(window.chrome&&window.chrome.webview)?window.chrome.webview:null;
+function setDockedUi(on){
+ document.body.classList.toggle('docked',!!on);
+ if($('dockButton')){$('dockButton').classList.toggle('active',!!on);$('dockButton').textContent=on?'恢复宽窗':'窄栏停靠'}
+}
+if($('dockButton'))$('dockButton').addEventListener('click',()=>{
+ if(wvHost)wvHost.postMessage({op:'dock_toggle'});
+ else setDockedUi(!document.body.classList.contains('docked'));
+});
+if($('trayHideButton')){
+ if(!wvHost)$('trayHideButton').style.display='none';
+ $('trayHideButton').addEventListener('click',()=>{if(wvHost)wvHost.postMessage({op:'hide_to_tray'})});
+}
+window.__ffAskClose=function(){if($('closeOverlay'))$('closeOverlay').classList.remove('hidden')};
+if($('closeCancel'))$('closeCancel').addEventListener('click',()=>{$('closeOverlay').classList.add('hidden')});
+if($('closeToTray'))$('closeToTray').addEventListener('click',()=>{
+ $('closeOverlay').classList.add('hidden');
+ if(wvHost)wvHost.postMessage({op:'hide_to_tray',remember:!!($('rememberClose')&&$('rememberClose').checked)});
+});
+if($('closeExit'))$('closeExit').addEventListener('click',()=>{
+ $('closeOverlay').classList.add('hidden');
+ if(wvHost)wvHost.postMessage({op:'exit_app',remember:!!($('rememberClose')&&$('rememberClose').checked)});
+});
+if(wvHost){
+ wvHost.addEventListener('message',ev=>{
+  const d=ev.data||{};
+  if(d.op==='host_ready'||d.op==='dock_state')setDockedUi(!!d.docked);
+ });
+ wvHost.postMessage({op:'ready'});
+}
 window.addEventListener('focus',()=>{if(window.innerWidth>=760)setTimeout(()=>{const t=$('taskText');if(t&&!t.disabled)t.focus()},80)});
 setInterval(refresh,400);
 refresh(true);

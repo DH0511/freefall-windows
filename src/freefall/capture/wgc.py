@@ -94,51 +94,128 @@ def _candidate_windows(name: str):
     return exact or found
 
 
-def capture_hwnd(hwnd: int, timeout: float = 3.0) -> Image.Image:
-    """Block for one WGC frame of ``hwnd`` and return an independent RGB copy."""
-    try:
-        from windows_capture import WindowsCapture
-    except Exception as exc:  # optional dependency / non-Windows
-        raise CaptureError(f"windows-capture unavailable: {exc}") from exc
-    done = threading.Event()
-    box: dict[str, Image.Image] = {}
-    capture = WindowsCapture(
-        window_hwnd=int(hwnd),
-        cursor_capture=False,
-        draw_border=False,
-        minimum_update_interval=80,
-    )
+class _PersistentWGCStream:
+    """Keep one background WindowsCapture session alive for the active HWND.
 
-    @capture.event
-    def on_frame_arrived(frame, control):
-        if "image" not in box:
-            # frame_buffer is a zero-copy view which is invalid after the
-            # callback returns: copy it into a Pillow RGB image immediately.
-            box["image"] = Image.fromarray(
+    Starting and tearing down a WinRT GraphicsCaptureSession four times per
+    second adds 80-200 ms per frame and flickers the window border on older
+    builds.  Reusing the active stream turns subsequent grabs into a sub-ms
+    copy of the latest arrived frame.
+    """
+
+    def __init__(self, hwnd: int) -> None:
+        from windows_capture import WindowsCapture
+
+        self.hwnd = int(hwnd)
+        self._lock = threading.Lock()
+        self._ready = threading.Event()
+        self._closed = False
+        self._latest: Image.Image | None = None
+        self._capture = WindowsCapture(
+            window_hwnd=self.hwnd,
+            cursor_capture=False,
+            draw_border=False,
+            minimum_update_interval=80,
+        )
+
+        @self._capture.event
+        def on_frame_arrived(frame, _control):
+            img = Image.fromarray(
                 frame.frame_buffer[:, :, :3][:, :, ::-1].copy()
             ).convert("RGB")
-        control.stop()
-        done.set()
+            with self._lock:
+                self._latest = img
+            self._ready.set()
 
-    @capture.event
-    def on_closed():
-        done.set()
+        @self._capture.event
+        def on_closed():
+            with self._lock:
+                self._closed = True
+            self._ready.set()
 
-    control = capture.start_free_threaded()
-    if not done.wait(timeout):
-        control.stop()
+        self._control = self._capture.start_free_threaded()
+
+    @property
+    def alive(self) -> bool:
+        with self._lock:
+            return not self._closed
+
+    def read(self, timeout: float = 3.0) -> Image.Image:
+        if not self._ready.wait(timeout):
+            self.close()
+            raise CaptureError("Windows Graphics Capture timed out (is the window minimized?)")
+        with self._lock:
+            img = self._latest
+            closed = self._closed
+        if img is None or closed:
+            self.close()
+            raise CaptureError("Windows Graphics Capture closed before delivering a frame")
+        return img.copy()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
         try:
-            control.wait()
+            self._control.stop()
         except Exception:
             pass
-        raise CaptureError("Windows Graphics Capture timed out (is the window minimized?)")
+        try:
+            self._control.wait()
+        except Exception:
+            pass
+
+
+_STREAM_LOCK = threading.Lock()
+_ACTIVE_STREAM: _PersistentWGCStream | None = None
+
+
+def close_active_stream() -> None:
+    """Stop the cached WGC session (if any)."""
+    global _ACTIVE_STREAM
+    with _STREAM_LOCK:
+        stream, _ACTIVE_STREAM = _ACTIVE_STREAM, None
+    if stream is not None:
+        stream.close()
+
+
+def capture_hwnd(hwnd: int, timeout: float = 3.0) -> Image.Image:
+    """Return an independent RGB frame for ``hwnd``, reusing a warm WGC stream."""
+    global _ACTIVE_STREAM
     try:
-        control.wait()
+        import windows_capture as _wc  # noqa: F401
+    except Exception as exc:  # optional dependency / non-Windows
+        raise CaptureError(f"windows-capture unavailable: {exc}") from exc
+
+    target = int(hwnd)
+    stale: _PersistentWGCStream | None = None
+    with _STREAM_LOCK:
+        stream = _ACTIVE_STREAM
+        if stream is None or stream.hwnd != target or not stream.alive:
+            stale = stream
+            stream = None
+            _ACTIVE_STREAM = None
+    if stale is not None:
+        stale.close()
+    if stream is None:
+        created = _PersistentWGCStream(target)
+        with _STREAM_LOCK:
+            if _ACTIVE_STREAM is None:
+                _ACTIVE_STREAM = created
+                stream = created
+            else:
+                stream = _ACTIVE_STREAM
+        if stream is not created:
+            created.close()
+    try:
+        return stream.read(timeout)
     except Exception:
-        pass
-    if "image" not in box:
-        raise CaptureError("Windows Graphics Capture closed before its first frame")
-    return box["image"]
+        with _STREAM_LOCK:
+            if _ACTIVE_STREAM is stream:
+                _ACTIVE_STREAM = None
+        stream.close()
+        raise
 
 
 class WGCWindowBackend:
@@ -197,3 +274,9 @@ class WGCWindowBackend:
             if self._fallback is not None:
                 return self._fallback.grab(display, max_edge)
             raise
+
+    def close(self) -> None:
+        close_active_stream()
+        close_fb = getattr(self._fallback, "close", None)
+        if callable(close_fb):
+            close_fb()

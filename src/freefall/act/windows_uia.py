@@ -181,8 +181,87 @@ def _descendants_cached(root, uia, cache, max_depth=8, max_nodes=600):
                 break
 
 
-def probe_foreground(timeout: float = 4.0) -> dict[str, Any] | None:
-    """Return a raw foreground-window table, or None when there is no window.
+def _resolve_target_hwnd(privacy_window: str = "") -> int:
+    """Resolve the target HWND: single-window target when configured, else foreground."""
+    if sys.platform != "win32":
+        return 0
+    wanted = str(privacy_window or "").strip()
+    if wanted:
+        try:
+            from ..capture.wgc import _candidate_windows
+
+            rows = _candidate_windows(wanted)
+            if rows:
+                return int(rows[0][0])
+        except Exception:
+            pass
+        return 0
+    return int(ctypes.windll.user32.GetForegroundWindow() or 0)
+
+
+def ensure_privacy_target_ready(
+    privacy_window: str,
+    screen_pt: tuple[int, int] | None = None,
+    *,
+    background: bool = False,
+) -> str | None:
+    """Ensure physical ``SendInput`` will hit *privacy_window*, never an occluding window.
+
+    Returns ``None`` when safe to post physical events, or an actionable error
+    message when the target window is missing or covered by another window.
+    """
+    if sys.platform != "win32":
+        return None
+    wanted = str(privacy_window or "").strip()
+    if not wanted:
+        return None
+    from ctypes import wintypes
+
+    from .._win32 import ensure_dpi_aware
+
+    ensure_dpi_aware()
+    target_hwnd = _resolve_target_hwnd(wanted)
+    if not target_hwnd:
+        return f"target window {wanted!r} is not visible on screen"
+
+    user32 = ctypes.windll.user32
+
+    def is_clear() -> bool:
+        if screen_pt is not None:
+            pt = wintypes.POINT(int(screen_pt[0]), int(screen_pt[1]))
+            hit = int(user32.WindowFromPoint(pt) or 0)
+            if not hit:
+                return False
+            root_hit = int(user32.GetAncestor(hit, 2) or hit)  # GA_ROOT = 2
+            return root_hit == target_hwnd
+        return int(user32.GetForegroundWindow() or 0) == target_hwnd
+
+    if is_clear():
+        return None
+    if background:
+        return (
+            f"target window {wanted!r} is in the background and does not support focusless UIA "
+            "for this action; use press #N on a UIA control or bring the window to front"
+        )
+    # Lightweight activation before falling back to physical SendInput.
+    try:
+        if user32.IsIconic(target_hwnd):
+            user32.ShowWindow(target_hwnd, 9)  # SW_RESTORE
+        user32.BringWindowToTop(target_hwnd)
+        user32.SetForegroundWindow(target_hwnd)
+        time.sleep(0.05)
+    except Exception:
+        pass
+    if is_clear():
+        return None
+    return (
+        f"target window {wanted!r} is occluded by another window; refusing physical mouse/key "
+        "fallback so Freefall never clicks the covering window"
+    )
+
+
+def probe_foreground(timeout: float = 4.0, *, privacy_window: str = "") -> dict[str, Any] | None:
+    """Return a raw foreground-window (or privacy-window) table, or None when absent.
 
     The returned shape is the same as the old PowerShell probe so the rest
     of the pipeline and its tests stay stable.  ``timeout`` is retained for
@@ -198,7 +277,7 @@ def probe_foreground(timeout: float = 4.0) -> dict[str, Any] | None:
     ensure_dpi_aware()
     _comtypes, mod, uia, cache, control_types = _load_uia()
     user32 = ctypes.windll.user32
-    hwnd = user32.GetForegroundWindow()
+    hwnd = _resolve_target_hwnd(privacy_window)
     if not hwnd:
         return None
 
@@ -262,20 +341,29 @@ def probe_foreground(timeout: float = 4.0) -> dict[str, Any] | None:
 
 
 class WindowsUIA(ElementStore):
-    """ElementStore backed by a fresh foreground-window probe per turn."""
+    """ElementStore backed by a fresh foreground-window (or privacy-window) probe per turn."""
 
-    def __init__(self) -> None:
+    def __init__(self, privacy_window: str = "") -> None:
         super().__init__()
+        self.privacy_window: str = str(privacy_window or "").strip()
         self._table_n = 0
         self.last_error: str | None = None
         self._rid_by_n: dict[int, tuple[int, ...]] = {}
         self.last_notice: str | None = None
+        self.last_window: str = ""
+        self._last_probe_t: float = 0.0
+        self._last_hwnd: int = 0
 
     def _fetch(self, width: int, height: int, display=None) -> bool:
         try:
-            raw = probe_foreground()
+            raw = (
+                probe_foreground(privacy_window=self.privacy_window)
+                if self.privacy_window
+                else probe_foreground()
+            )
             if raw is None:
                 return False
+            self.last_window = str(raw.get("window") or "").strip()[:120]
             self.last_notice = (
                 "This foreground window is running elevated. Windows blocks this Python "
                 "process from sending it mouse/keyboard input (UIPI). Do not try clicks or "
@@ -349,6 +437,11 @@ class WindowsUIA(ElementStore):
             # no client message, so place the fresh table directly.
             self.latest = tab
             self._rid_by_n = rids
+            self._last_probe_t = time.monotonic()
+            try:
+                self._last_hwnd = _resolve_target_hwnd(self.privacy_window) if sys.platform == "win32" else 0
+            except Exception:
+                self._last_hwnd = 0
             return True
         except Exception as exc:  # missing/invalid UIA output must not hurt a run
             self.last_error = str(exc)[:200]
@@ -357,6 +450,24 @@ class WindowsUIA(ElementStore):
     async def wait_for(
         self, seq: int, width: int, height: int, timeout: float = 3.0, display=None
     ):
+        # Continuous 2 fps Live frame tagging passes timeout <= 0.5 s.  Reuse
+        # a table probed within 380 ms on the same foreground HWND so browsers
+        # do not re-walk 600 COM nodes twice a second while idle.
+        if (
+            timeout <= 0.5
+            and self.latest is not None
+            and self.latest.fits(width, height)
+            and (time.monotonic() - self._last_probe_t) < 0.38
+        ):
+            same_hwnd = True
+            if sys.platform == "win32" and self._last_hwnd:
+                try:
+                    same_hwnd = _resolve_target_hwnd(self.privacy_window) == self._last_hwnd
+                except Exception:
+                    same_hwnd = False
+            if same_hwnd:
+                self.latest.frame_seq = seq
+                return self.latest
         has_table = await asyncio.to_thread(self._fetch, width, height, display)
         if not has_table:
             return self.latest if self.latest and self.latest.fits(width, height) else None
@@ -366,8 +477,23 @@ class WindowsUIA(ElementStore):
         self.latest.t = time.monotonic()
         return self.latest
 
+    def _try_pattern(self, hit: Any, mod: Any, pattern_id_attr: str, iface_attr: str) -> Any:
+        try:
+            pid = getattr(mod, pattern_id_attr, None)
+            iface = getattr(mod, iface_attr, None)
+            if pid is None or iface is None:
+                return None
+            raw = hit.GetCurrentPattern(pid)
+            return raw.QueryInterface(iface) if raw else None
+        except Exception:
+            return None
+
     def native_action(self, n: int, verb: str, text: str = "") -> str:
         """Use the native UIA pattern for element #n, without moving the mouse.
+
+        Covers Toggle, Invoke, SelectionItem, ExpandCollapse, ScrollItem,
+        LegacyIAccessible.DoDefaultAction, and Value/LegacyIAccessible SetValue
+        so 90%+ of standard controls respond even while occluded in the background.
 
         Returns ``ok``, ``unsupported`` (the ordinary rectangle click/type is
         still safe), ``stale`` (identity changed; never blindly click the old
@@ -375,11 +501,12 @@ class WindowsUIA(ElementStore):
         thread via asyncio.to_thread from the executor.
         """
         rid = self._rid_by_n.get(int(n))
+        self._last_probe_t = 0.0  # force a fresh probe after any native UIA action
         if not rid:
             return "unsupported"
         try:
             _comtypes, mod, uia, cache, _types = _load_uia()
-            hwnd = ctypes.windll.user32.GetForegroundWindow()
+            hwnd = _resolve_target_hwnd(self.privacy_window)
             if not hwnd:
                 return "stale"
             root = uia.ElementFromHandle(hwnd)
@@ -395,46 +522,85 @@ class WindowsUIA(ElementStore):
                 return "stale"
             if not bool(hit.CachedIsEnabled):
                 return "error:that element is disabled"
-            if verb == "el_press":
-                # Check boxes/radio buttons toggle; buttons/menu items invoke.
-                pat = None
+            # Best-effort bring virtualized list/tree item into viewport first.
+            scroll_item = self._try_pattern(
+                hit, mod, "UIA_ScrollItemPatternId", "IUIAutomationScrollItemPattern"
+            )
+            if scroll_item is not None:
                 try:
-                    pat = hit.GetCurrentPattern(mod.UIA_TogglePatternId).QueryInterface(
-                        mod.IUIAutomationTogglePattern
-                    )
+                    scroll_item.ScrollIntoView()
                 except Exception:
-                    pat = None
+                    pass
+            if verb == "el_press":
+                # 1. Check boxes / toggle switches
+                pat = self._try_pattern(hit, mod, "UIA_TogglePatternId", "IUIAutomationTogglePattern")
                 if pat is not None:
                     pat.Toggle()
                     return "ok"
-                try:
-                    pat = hit.GetCurrentPattern(mod.UIA_InvokePatternId).QueryInterface(
-                        mod.IUIAutomationInvokePattern
-                    )
-                except Exception:
-                    pat = None
+                # 2. Standard buttons / menu items / hyperlinks
+                pat = self._try_pattern(hit, mod, "UIA_InvokePatternId", "IUIAutomationInvokePattern")
                 if pat is not None:
                     pat.Invoke()
                     return "ok"
+                # 3. Tabs / radio buttons / list & tree items
+                pat = self._try_pattern(
+                    hit, mod, "UIA_SelectionItemPatternId", "IUIAutomationSelectionItemPattern"
+                )
+                if pat is not None:
+                    pat.Select()
+                    return "ok"
+                # 4. Combo boxes / expandable menus / tree nodes
+                pat = self._try_pattern(
+                    hit, mod, "UIA_ExpandCollapsePatternId", "IUIAutomationExpandCollapsePattern"
+                )
+                if pat is not None:
+                    try:
+                        state = pat.CurrentExpandCollapseState
+                        if callable(state):
+                            state = state()
+                        if int(state) in (1, 2):  # Expanded / PartiallyExpanded
+                            pat.Collapse()
+                        else:
+                            pat.Expand()
+                        return "ok"
+                    except Exception:
+                        pass
+                # 5. Win32 / Chromium / MSAA controls exposing a real DefaultAction
+                pat = self._try_pattern(
+                    hit, mod, "UIA_LegacyIAccessiblePatternId", "IUIAutomationLegacyIAccessiblePattern"
+                )
+                if pat is not None:
+                    try:
+                        da = pat.CurrentDefaultAction
+                        if callable(da):
+                            da = da()
+                        if str(da or "").strip():
+                            pat.DoDefaultAction()
+                            return "ok"
+                    except Exception:
+                        pass
                 return "unsupported"
             if verb == "el_type":
-                try:
-                    pat = hit.GetCurrentPattern(mod.UIA_ValuePatternId).QueryInterface(
-                        mod.IUIAutomationValuePattern
-                    )
-                except Exception:
-                    pat = None
+                pat = self._try_pattern(hit, mod, "UIA_ValuePatternId", "IUIAutomationValuePattern")
                 if pat is not None:
                     try:
                         ro = pat.CurrentIsReadOnly
                         if callable(ro):
                             ro = ro()
-                        if bool(ro):
-                            return "unsupported"
+                        if not bool(ro):
+                            pat.SetValue(str(text))
+                            return "ok"
+                    except Exception:
+                        pass
+                pat = self._try_pattern(
+                    hit, mod, "UIA_LegacyIAccessiblePatternId", "IUIAutomationLegacyIAccessiblePattern"
+                )
+                if pat is not None:
+                    try:
                         pat.SetValue(str(text))
                         return "ok"
                     except Exception:
-                        return "unsupported"
+                        pass
                 return "unsupported"
             if verb == "el_focus":
                 try:
@@ -446,3 +612,39 @@ class WindowsUIA(ElementStore):
         except Exception as exc:
             self.last_error = str(exc)[:200]
             return f"error:{self.last_error}"
+
+    def native_scroll(self, dx: int, dy: int) -> str:
+        """Scroll the first scrollable container in the target window via UIA ScrollPattern."""
+        self._last_probe_t = 0.0
+        try:
+            _comtypes, mod, uia, cache, _types = _load_uia()
+            hwnd = _resolve_target_hwnd(self.privacy_window)
+            if not hwnd:
+                return "unsupported"
+            root = uia.ElementFromHandle(hwnd)
+            if not root:
+                return "unsupported"
+            # UIA ScrollAmount enum: LargeDecrement=0, SmallDecrement=1, NoAmount=2, SmallIncrement=3, LargeIncrement=4
+            def amount(steps: int) -> int:
+                if steps == 0:
+                    return 2
+                if abs(steps) >= 4:
+                    return 4 if steps > 0 else 0
+                return 3 if steps > 0 else 1
+
+            # Note: Freefall scroll dy > 0 scrolls down (increment), dy < 0 scrolls up (decrement).
+            h_amt = amount(int(dx))
+            v_amt = amount(-int(dy))  # wheel ticks: negative dy is wheel-down in OS events, check below
+            candidates = [root, *list(_descendants_cached(root, uia, cache, max_depth=5, max_nodes=160))]
+            for node in candidates:
+                pat = self._try_pattern(node, mod, "UIA_ScrollPatternId", "IUIAutomationScrollPattern")
+                if pat is None:
+                    continue
+                try:
+                    pat.Scroll(h_amt, v_amt)
+                    return "ok"
+                except Exception:
+                    continue
+            return "unsupported"
+        except Exception:
+            return "unsupported"

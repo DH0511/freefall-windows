@@ -32,10 +32,48 @@ def _public_line(value: Any, limit: int) -> bool:
     )
 
 
+_SEARCH_HINTS = (
+    "search",
+    "filter",
+    "query",
+    "find",
+    "搜索",
+    "查找",
+    "查询",
+    "过滤",
+    "输入",
+    "编辑",
+    "文本",
+)
+INPUT_SLOT = "{input}"
+
+
 def _search_field(el: dict) -> bool:
     # Unknown focus, a dialog, or a credential-like alias rules out recording
     # the whole task, including its request. Check again against the live field.
-    return SafetyGate.fast_field(el) and (el["role"] == "AXSearchField" or "search" in element_name(el).casefold())
+    if not SafetyGate.fast_field(el):
+        return False
+    if el["role"] in ("AXSearchField", "AXEdit"):
+        return True
+    lowered = element_name(el).casefold()
+    return any(hint in lowered for hint in _SEARCH_HINTS)
+
+
+def valid_input_token(word: str) -> bool:
+    """Whether *word* is a safe single-token argument for a routine type step."""
+    if not isinstance(word, str) or not (1 <= len(word) <= 40):
+        return False
+    if word == INPUT_SLOT:
+        return True
+    if any(ch.isspace() for ch in word) or not word.isprintable():
+        return False
+    if not all(ch.isalnum() or ch in "_-+.@" for ch in word):
+        return False
+    if "@" in word:
+        return False  # avoid email-like tokens in automatic routine slots
+    if redact(word) != word or not fast_name_ok(word):
+        return False
+    return not any(SENSITIVE_FIELD.search(r) for r in readings(word))
 
 
 def _word(request: str, index: int | None) -> str:
@@ -43,7 +81,7 @@ def _word(request: str, index: int | None) -> str:
     if type(index) is not int or not 1 <= index <= len(words):
         raise ValueError("invalid routine word")
     word = words[index - 1]
-    if len(word) > 40 or not word.isalpha() or not fast_name_ok(word):
+    if not valid_input_token(word):
         raise ValueError("not a plain search term")
     return word
 
@@ -118,7 +156,10 @@ class Step:
         if self.action == "type":
             if not _search_field(el):
                 return None
-            line += " " + quote(_word(request, self.word))
+            token = _word(request, self.word)
+            if token == INPUT_SLOT:
+                return None  # unfilled {input} slot: need an argument or planner hand-off
+            line += " " + quote(token)
         cmd = parse_line(line, width=table.width, height=table.height, elements=table)
         return cmd if isinstance(cmd, Command) else None
 
@@ -131,6 +172,42 @@ class Routine:
 
     def payload(self) -> dict:
         return dict(request=self.request, target=self.target, steps=[step.payload() for step in self.steps])
+
+    @property
+    def has_input_slot(self) -> bool:
+        words = self.request.split()
+        for step in self.steps:
+            if step.action == "type" and step.word is not None:
+                if 1 <= step.word <= len(words) and words[step.word - 1] == INPUT_SLOT:
+                    return True
+        return False
+
+    @property
+    def accepts_input(self) -> bool:
+        return any(step.action == "type" and step.word is not None for step in self.steps)
+
+    def bind_input(self, arg: str) -> Routine | None:
+        """Return a new Routine with *arg* substituted into its typed word slot(s)."""
+        arg = str(arg or "").strip()
+        if not arg or arg == INPUT_SLOT or not valid_input_token(arg) or not self.accepts_input:
+            return None
+        words = self.request.split()
+        slot_indices = [
+            step.word - 1
+            for step in self.steps
+            if step.action == "type" and step.word is not None and 1 <= step.word <= len(words)
+        ]
+        if not slot_indices:
+            return None
+        explicit = [idx for idx in slot_indices if words[idx] == INPUT_SLOT]
+        targets = explicit if explicit else slot_indices
+        updated = list(words)
+        for idx in targets:
+            updated[idx] = arg
+        new_request = " ".join(updated)
+        if not _valid_goal(new_request, self.target):
+            return None
+        return Routine(new_request, self.target, self.steps)
 
     @classmethod
     def read(cls, data: dict, where: str = "routine") -> Routine:

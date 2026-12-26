@@ -27,8 +27,9 @@ from PIL import Image, ImageChops
 
 from .. import draw
 from ..audio.utterance import is_stop
-from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
+from ..commands import POINTER, VERB_ALIASES, Command, Rejected, element_name, element_role, parse_line, quote
 from ..decide.base import Question
+from ..elements import ACTIONABLE
 from ..types import Frame, ToolSpec
 from ..brain.prompt import custom_instructions_note
 from ..capture.som import annotate_frame_with_som
@@ -55,6 +56,11 @@ Tools:
     answer "a written answer with details"    clear
   @"target" becomes the target's centre. Drawings fade after a few seconds; Esc clears them.
 - task(op, text): op "delegate" hands long or multi-app jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
+
+Routing rule:
+- Single visible step (pressing a visible #N control, typing into a visible #N field, or opening one app/URL with `open "..."`): run it immediately with `act` (`press #N`, `type #N "text"`, `open "..."`).
+- Multi-step jobs (2 or more steps across changing screens, menus, dialogs, or apps): prefer `task(op="delegate", text="...")` so the background planner runs with full verification and reflex zoom recovery while you keep talking.
+- When `act` or `find` cannot locate a target and returns `visible controls: #3 button "..."`, pick the matching `#N` (`press #3` or `type #5 "..."`) instead of repeating the missed description.
 
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
 
@@ -314,6 +320,7 @@ class LiveAgent:
         self.trace: list[dict[str, Any]] = []
         self.metrics = LiveMetrics()
         self.refs: dict[str, Found] = {}
+        self._som_table = None
         self.tasks: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._cancelled_calls: set[str] = set()
@@ -497,6 +504,11 @@ class LiveAgent:
                             f.seq, f.width, f.height, timeout=0.25, display=f.display
                         )
                         if table is not None:
+                            if getattr(getattr(self.s, "cfg", None), "icon_boxes", True):
+                                from ..capture.icon_boxes import augment_table_with_icons
+
+                                table = augment_table_with_icons(send, table)
+                            self._som_table = table
                             send = annotate_frame_with_som(send, table)
                     except Exception:
                         pass
@@ -740,10 +752,79 @@ class LiveAgent:
         self.refs[key] = found
         return key
 
+    async def _current_table(self, frame: Frame | None, *, timeout: float = 0.25):
+        if frame is None:
+            return None
+        elements = getattr(self.s, "elements", None)
+        if elements is None:
+            return None
+        try:
+            table = await elements.wait_for(
+                frame.seq, frame.width, frame.height, timeout=timeout, display=frame.display
+            )
+        except Exception:
+            table = None
+        if table is not None and getattr(getattr(self.s, "cfg", None), "icon_boxes", True):
+            cached = getattr(self, "_som_table", None)
+            if cached is not None and cached.table == table.table and cached.fits(frame.width, frame.height):
+                return cached
+            try:
+                from ..capture.icon_boxes import augment_table_with_icons
+
+                table = augment_table_with_icons(frame, table)
+                self._som_table = table
+            except Exception:
+                pass
+        return table
+
+    async def _visible_controls_summary(self, limit: int = 15) -> tuple[str, list[str]]:
+        ring = getattr(self.s, "ring", None)
+        frame = ring.newest() if ring is not None else None
+        elements = getattr(self.s, "elements", None)
+        state = getattr(self.s, "state", None)
+        win = str(
+            getattr(elements, "last_window", "")
+            or (state.get("frontmost_app") if isinstance(state, dict) else "")
+            or ""
+        ).strip()
+        table = await self._current_table(frame, timeout=0.2) if frame is not None else getattr(elements, "latest", None)
+        if table is None:
+            return win, []
+        named: list[str] = []
+        unnamed: list[str] = []
+        for n, el in table.elements.items():
+            if el.get("role") not in ACTIONABLE or el.get("enabled") is False:
+                continue
+            role = element_role(el)
+            name = element_name(el)
+            if name:
+                named.append(f"#{n} {role} {quote(name[:36])}")
+            elif el.get("icon_box"):
+                unnamed.append(f"#{n} {role} (icon)")
+            else:
+                unnamed.append(f"#{n} {role}")
+        return win, (named + unnamed)[:limit]
+
+    async def _miss_message(self, desc: str) -> str:
+        base = f"could not find {desc!r} on screen"
+        win, items = await self._visible_controls_summary(limit=15)
+        parts: list[str] = []
+        if win:
+            parts.append(f"front window: {quote(win[:60])}")
+        if items:
+            parts.append(f"visible controls: {', '.join(items)}; retry with press #N")
+        return f"{base} ({'; '.join(parts)})" if parts else base
+
     async def tool_find(self, target: str = "") -> dict:
         f = await self.resolver.find(target, wait_s=0.6)
         if f is None:
-            return {"ok": True, "found": False, "target": target}
+            win, items = await self._visible_controls_summary(limit=15)
+            out: dict[str, Any] = {"ok": True, "found": False, "target": target}
+            if win:
+                out["window"] = win
+            if items:
+                out["visible_controls"] = items
+            return out
         await self.s.emit(
             "ink.draw",
             shape="circle",
@@ -770,7 +851,7 @@ class LiveAgent:
                 if desc:
                     f = await self.resolver.find(desc)
                     if f is None:
-                        return None, f"could not find {desc!r} on screen"
+                        return None, await self._miss_message(desc)
                     self._ref(f)
                 else:
                     f = self.refs.get(m.group(3))
@@ -783,14 +864,7 @@ class LiveAgent:
         frame = self.s.ring.newest()
         table = None
         if "#" in resolved and frame is not None:
-            elements = getattr(self.s, "elements", None)
-            if elements is not None:
-                try:
-                    table = await elements.wait_for(
-                        frame.seq, frame.width, frame.height, timeout=0.4, display=frame.display
-                    )
-                except Exception:
-                    table = None
+            table = await self._current_table(frame, timeout=0.4)
         p = parse_line(
             resolved,
             width=frame.width if frame else None,
@@ -801,6 +875,12 @@ class LiveAgent:
             return None, f"bad line {line!r}: {p.reason}"
         if p is None:
             return None, f"not a command: {line!r}"
+        if p.verb == "el_press" and isinstance(p.args.get("element"), dict) and p.args["element"].get("icon_box"):
+            el = p.args["element"]
+            cx = int(el["x"]) + int(el["w"]) // 2
+            cy = int(el["y"]) + int(el["h"]) // 2
+            self._ref(Found(cx, cy, f"icon #{p.args.get('el')}", "icon_box", 0.0))
+            return f"click {cx} {cy}", None
         if p.verb in POINTER:
             pts = (
                 [(p.args["x1"], p.args["y1"]), (p.args["x2"], p.args["y2"])]
@@ -885,7 +965,8 @@ class LiveAgent:
                 desc = m.group(1) or m.group(2)
                 f = await self.resolver.find(desc) if desc else self.refs.get(m.group(3))
                 if f is None:
-                    return {"ok": False, "error": f"could not find {desc or m.group(3)!r} on screen"}
+                    err = await self._miss_message(desc) if desc else f"could not find {m.group(3)!r} on screen"
+                    return {"ok": False, "error": err}
                 if desc:
                     self._ref(f)
                 line = line[: m.start()] + f"{f.x} {f.y}" + line[m.end() :]

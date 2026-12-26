@@ -41,13 +41,34 @@ def catalog(data: dict) -> dict[str, Routine]:
 
 
 def match(routines: dict[str, Routine], text: str, *, exact: bool = False) -> Routine | None:
-    verb, _, name = _key(text).partition(" ")
-    if verb != "run":
+    raw = " ".join(text.split())
+    verb, _, rest = raw.partition(" ")
+    if verb.casefold() != "run" or not rest:
         return None
+    name = rest.casefold()
     # Speech transcription often adds a final period. Prefer the exact name.
     if exact or name in routines:
         return routines.get(name)
-    return routines.get(name.removesuffix("."))
+    trimmed = name.removesuffix(".")
+    if trimmed in routines:
+        return routines.get(trimmed)
+    # Parameterized invocation: `run <routine_name> <arg>` or `run <routine_name>: <arg>`
+    # Longest registered routine prefix wins; case of <arg> is preserved from *raw*.
+    for key in sorted(routines, key=len, reverse=True):
+        if not trimmed.startswith(key):
+            continue
+        tail_raw = rest[len(key) :].strip()
+        if tail_raw.startswith((":", "：")):
+            tail_raw = tail_raw[1:].strip()
+        elif not rest[len(key) : len(key) + 1].isspace():
+            continue
+        tail_raw = tail_raw.removesuffix(".").strip()
+        if not tail_raw:
+            continue
+        bound = routines[key].bind_input(tail_raw)
+        if bound is not None:
+            return bound
+    return None
 
 
 async def replay(brain, routine: Routine) -> RunResult | None:

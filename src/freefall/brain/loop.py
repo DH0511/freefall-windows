@@ -1876,11 +1876,12 @@ class Brain:
             if chain:
                 self.feedback.append(f"AX at inspect {box} center: " + " < ".join(e.label() for e in chain[:3]))
 
-    def _annotate_planner_images(self, images: list[Frame], table) -> list[Frame]:
-        """Give the planner a private SoM-annotated copy of the newest frame."""
+    def _annotate_planner_images(self, images: list[Frame], table, *, main_index: int = -1) -> list[Frame]:
+        """Give the planner a private SoM-annotated copy of the newest main frame."""
         if self.cfg.som_overlay and table is not None and images:
+            idx = main_index if -len(images) <= main_index < len(images) else -1
             try:
-                images[-1] = annotate_frame_with_som(images[-1], table)
+                images[idx] = annotate_frame_with_som(images[idx], table)
             except Exception:
                 pass  # a hidden visual aid must never block the task
         return images
@@ -1986,6 +1987,13 @@ class Brain:
                 self._roi_prev = roi_viewport
             except Exception:
                 self._roi_prev = None
+        if table is not None and getattr(self.cfg, "icon_boxes", True):
+            try:
+                from ..capture.icon_boxes import augment_table_with_icons
+
+                self.table = table = augment_table_with_icons(frame, table)
+            except Exception:
+                pass
         request_t = self.clock.now()
         obs_t = max(frame.t, frame.meta.get("verified_t", frame.t))
         # feedback clock: this request includes the frames that showed earlier effects
@@ -2044,7 +2052,8 @@ class Brain:
         self.feedback = []
         images = list(frames) + self.extra_images
         self.extra_images = []
-        images = self._annotate_planner_images(images, table)
+        main_idx = len(frames) - 1 if frames else -1
+        images = self._annotate_planner_images(images, table, main_index=main_idx)
         prompt = system_prompt(
             self.space,
             pointer=self.pointer is not None and not self.cfg.guide,
@@ -2520,6 +2529,14 @@ class Brain:
                         f"No visible screen change after {cmd.as_written}. "
                         "Verify the target position or try a different control."
                     )
+                    if self.cfg.action_reflex:
+                        from .reflex import no_change_zoom
+
+                        zoom_frame, zoom_note = no_change_zoom(cmd, self.ring.newest())
+                        if zoom_frame is not None and zoom_note:
+                            self.extra_images.append(zoom_frame)
+                            self.feedback.append(zoom_note)
+                            self._log("action_reflex_zoom", command=cmd.as_written)
             elif self.cfg.action_reflex and self._last_mutating_cmd is not None and (changed is not None or moved):
                 from .reflex import reflex_note
 

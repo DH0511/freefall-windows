@@ -85,3 +85,29 @@ def test_windows_edit_role_is_actionable_and_treated_as_a_text_input():
     assert {"AXEdit"} <= TEXT_INPUT_ROLES
     assert {"AXEdit"} <= SINGLE_LINE_ROLES
     assert {"AXEdit"} <= FAST_INPUT_ROLES
+
+
+def test_short_timeout_live_wait_for_reuses_recent_same_window_probe(monkeypatch):
+    import asyncio
+
+    calls = 0
+    raw = {
+        "screen": [1280, 800],
+        "window": "计算器",
+        "elements": [{"role": "Button", "name": "七", "id": "num7", "value": "", "enabled": True, "x": 10, "y": 10, "w": 40, "h": 30}],
+    }
+
+    def counted_probe():
+        nonlocal calls
+        calls += 1
+        return raw
+
+    monkeypatch.setattr(windows_uia, "probe_foreground", counted_probe)
+    store = windows_uia.WindowsUIA()
+    t1 = asyncio.run(store.wait_for(1, 1280, 800, timeout=0.25))
+    t2 = asyncio.run(store.wait_for(2, 1280, 800, timeout=0.25))
+    assert t1 is not None and t2 is t1 and t2.frame_seq == 2
+    assert calls == 1
+    # Full planner probe (timeout=3.0) always refreshes.
+    asyncio.run(store.wait_for(3, 1280, 800, timeout=3.0))
+    assert calls == 2

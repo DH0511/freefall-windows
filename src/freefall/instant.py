@@ -52,10 +52,14 @@ MAX_PAGES = 10
 _WINDOWS_QUICK = {
     "打开计算器": ("open", "计算器"), "计算器": ("open", "计算器"),
     "打开记事本": ("open", "记事本"), "记事本": ("open", "记事本"),
-    "打开文件资源管理器": ("open", "explorer.exe"), "文件资源管理器": ("open", "explorer.exe"),
-    "打开任务管理器": ("open", "taskmgr.exe"), "任务管理器": ("open", "taskmgr.exe"),
-    "打开设置": ("open", "ms-settings:"), "设置": ("open", "ms-settings:"),
-    "打开画图": ("open", "mspaint.exe"), "画图": ("open", "mspaint.exe"),
+    "打开文件资源管理器": ("open", "explorer"), "文件资源管理器": ("open", "explorer"),
+    "打开任务管理器": ("open", "taskmgr"), "任务管理器": ("open", "taskmgr"),
+    "打开设置": ("open", "settings"), "设置": ("open", "settings"),
+    "打开画图": ("open", "mspaint"), "画图": ("open", "mspaint"),
+    "打开浏览器": ("open", "浏览器"), "打开控制面板": ("open", "控制面板"), "控制面板": ("open", "控制面板"),
+    "打开下载": ("open", "下载"), "打开下载文件夹": ("open", "下载"), "下载文件夹": ("open", "下载"),
+    "打开桌面": ("open", "桌面"), "打开桌面文件夹": ("open", "桌面"),
+    "打开文档": ("open", "文档"), "打开文档文件夹": ("open", "文档"),
     "显示桌面": ("press", ("win", "d")), "回到桌面": ("press", ("win", "d")),
     "最小化所有窗口": ("press", ("win", "d")),
     "最大化窗口": ("press", ("win", "up")), "最小化窗口": ("press", ("win", "down")),
@@ -73,7 +77,18 @@ _WINDOWS_QUICK = {
     "重命名": ("press", ("F2",)), "全屏": ("press", ("F11",)),
 }
 
-# Words that make a phrase a task for the model rather than an instant command.
+def match_windows_quick(text: str) -> Intent | None:
+    """Exact Windows desktop one-turn skill match, tolerating trailing punctuation."""
+    if not isinstance(text, str) or "\n" in text.strip():
+        return None
+    low = text.strip().rstrip(" .!。！？，,；;~～").strip().lower()
+    if not low:
+        return None
+    quick = _WINDOWS_QUICK.get(low)
+    if not quick:
+        return None
+    kind, value = quick
+    return Intent(kind, keys=value) if kind == "press" else Intent(kind, text=value)
 _TASKY = re.compile(
     r"\b(and|then|in|into|on|onto|to|with|for|from|at|about|after|before|until|so|that|which|if)\b|[,;:!?]", re.I
 )
@@ -261,13 +276,12 @@ def match(
                     link = retry
             if link:
                 return Intent("open", text=link)
+    if resolve_platform(platform) == "windows" and (quick_intent := match_windows_quick(request)):
+        return quick_intent
     s = request.replace("’", "'").rstrip(" .!").strip()
     if not s:
         return None
     low = s.lower()
-    if resolve_platform(platform) == "windows" and (quick := _WINDOWS_QUICK.get(low)):
-        kind, value = quick
-        return Intent(kind, keys=value) if kind == "press" else Intent(kind, text=value)
     # Split the verb on any whitespace run, not just a literal space: pasted
     # or dictated text may carry a tab or nonbreaking space after the verb
     # ("press\tcmd+t"), which must not send the command to the model (#422).

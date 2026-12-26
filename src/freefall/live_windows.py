@@ -120,7 +120,7 @@ async def _run_async(args, cfg) -> int:
     except Exception as exc:
         print(f"annotations unavailable: {exc}", file=sys.stderr)
     session.local_executor = executor
-    session.elements = WindowsUIA()
+    session.elements = WindowsUIA(privacy_window=cfg.privacy_window)
     executor.uia = session.elements
     try:
         from .act.windows_focus import release_console

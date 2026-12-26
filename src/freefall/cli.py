@@ -1102,7 +1102,7 @@ async def _run_async(args, cfg: Config) -> int:
     from .act.focus import make_front_app
     from .act.windows_uia import WindowsUIA
 
-    uia_table = WindowsUIA() if sys.platform == "win32" else None
+    uia_table = WindowsUIA(privacy_window=cfg.privacy_window) if sys.platform == "win32" else None
     if uia_table is not None:
         executor.uia = uia_table
 
@@ -1262,7 +1262,29 @@ async def _run_async(args, cfg: Config) -> int:
         # even if a previous command left an unfinished task active.
         request = tasks.add(task_text, activate=True)
         brain.note_task_id = request.id
-        if routine is None:
+        quick_intent = None
+        if sys.platform == "win32" and not guide and routine is None and recording is None:
+            from .instant import match_windows_quick
+
+            quick_intent = match_windows_quick(task_text)
+        if quick_intent is not None:
+            from .brain.loop import RunResult
+            from .instant import plan as plan_instant
+
+            out(f"instant skill: {task_text} (zero model call)")
+            frame0 = ring.newest() or await ring.wait_first()
+            fw = frame0.width if frame0 is not None else int(display.width_pt or 1280)
+            fh = frame0.height if frame0 is not None else int(display.height_pt or 800)
+            lines = plan_instant(quick_intent, fw, fh)
+            with brain.acting():
+                await brain.raw(lines)
+            failed = [m for m in brain.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+            if failed:
+                err_msg = str(failed[0].extra.get("error") or "blocked by the safety gate")
+                result = RunResult("error", error=err_msg, commands=len(brain.timings), timings=brain.timings)
+            else:
+                result = RunResult("done", task_text, commands=len(lines), timings=brain.timings)
+        elif routine is None:
             out(f"task: {task_text}")
             result = await brain.run(task_text)
         else:

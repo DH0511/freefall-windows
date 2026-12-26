@@ -17,3 +17,18 @@ def test_reflex_note_reports_changed_frame_with_box():
 
 def test_reflex_note_is_silent_when_frame_did_not_change():
     assert reflex_note("press #7", _frame(changed=False)) is None
+
+
+def test_no_change_zoom_builds_2x_closeup_around_missed_click():
+    from io import BytesIO
+    from PIL import Image
+    from freefall.brain.reflex import no_change_zoom
+    from freefall.commands import parse_line
+
+    buf = BytesIO()
+    Image.new("RGB", (400, 300), (30, 40, 50)).save(buf, format="JPEG")
+    f = Frame(jpeg=buf.getvalue(), width=400, height=300, t=1.0)
+    zoom, note = no_change_zoom(parse_line("click 120 90"), f)
+    assert zoom is not None and note is not None
+    assert zoom.width == 400 and zoom.height == 300  # 200x150 crop enlarged 2x
+    assert "ACTION REFLEX: attached a 2x close-up around (120, 90)" in note

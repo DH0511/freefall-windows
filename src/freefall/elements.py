@@ -122,6 +122,8 @@ class ElementTable:
             value = el.get("value")
             if value and value != name:
                 line += " = " + quote(value[:PROMPT_VALUE_CHARS])
+            if el.get("icon_box"):
+                line += " (icon)"
             if el.get("enabled") is False:
                 line += " (disabled)"
             if el.get("layer"):

@@ -112,3 +112,22 @@ def test_hud_is_separate_from_teaching_marks_and_reply_summary_is_short():
     assert label.startswith("💬 ") and len(label[2:]) == 48
     overlay.clear_hud()
     assert overlay._hud is None
+
+
+def test_overlay_maps_auto_roi_viewport_shapes_and_erase_to_full_frame():
+    overlay = _overlay()
+    crop_frame = SimpleNamespace(
+        width=640,
+        height=400,
+        display=None,
+        meta={"viewport": {"x": 320, "y": 200, "width": 640, "height": 400, "full_width": 1280, "full_height": 800}},
+    )
+    assert overlay.draw(Command("box", {"x": 100, "y": 50, "w": 200, "h": 100}, "box", 1), crop_frame) is None
+    rect = next(s for s in overlay._shapes if s["kind"] == "rect")
+    assert abs(rect["x"] - (320 + 100) / 1280) < 1e-9
+    assert abs(rect["y"] - (200 + 50) / 800) < 1e-9
+    assert abs(rect["w"] - 200 / 1280) < 1e-9
+    assert abs(rect["h"] - 100 / 800) < 1e-9
+
+    assert overlay.draw(Command("erase", {"x": 80, "y": 40, "w": 60, "h": 40}, "erase", 2), crop_frame) is None
+    assert overlay._shapes == []

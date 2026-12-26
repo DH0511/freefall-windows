@@ -543,10 +543,11 @@ three beginner playground cards only fill the task box and do not auto-run.
 
 Validation: focused three-phase suite, 331 passed in the normal Python 3.13
 runtime; WGC occluded-window capture and an installed-build HUD launch were
-also checked. Packaging includes the WebView2 DLLs and `hud_host.ps1`; a
-regression test guards their package-data entries. Final MSI:
-**113,798,773 bytes**, SHA-256
-`64367689607BCE66AF9A04ACE9BAE1F2FAE380DAE7B279FEC49C913E55964FC7`.
+also checked. Packaging includes the WebView2 DLLs, `hud_host.ps1` and `desktop_host.ps1`,
+and prunes unused OpenCV FFmpeg videoio binaries, NumPy test suites and `.pyi`
+stubs; a regression test guards the package-data entries. Final MSI:
+**93,009,885 bytes**, SHA-256
+`F04E1872D382CDB85151A34518F9B06C737DB8FA25FF8D08FE64F4B2BAC1A9A0`.
 No OSWorld re-run was made.
 
 ### Chromium / Windows UIA input fix (2026-12-24)

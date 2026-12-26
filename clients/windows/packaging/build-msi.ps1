@@ -208,7 +208,7 @@ Get-ChildItem -LiteralPath $SitePackages -Recurse -Filter "direct_url.json" | Re
 # extension modules go. The import check below proves what stays still loads.
 $Pruned = @()
 foreach ($Pattern in @("setuptools", "setuptools-*.dist-info", "_distutils_hack", "distutils-precedence.pth",
-    "adodbapi", "isapi", "pythonwin", "win32com", "win32comext", "pythoncom.py",
+    "adodbapi", "isapi", "pythonwin", "win32com", "win32comext", "pythoncom.py", "PyWin32.chm",
     "win32\Demos", "win32\test", "win32\scripts", "win32\include", "win32\libs")) {
   foreach ($Item in @(Get-Item -Path (Join-Path $SitePackages $Pattern) -ErrorAction SilentlyContinue)) {
     Remove-Item -LiteralPath $Item.FullName -Recurse -Force
@@ -226,6 +226,28 @@ foreach ($Item in @(Get-ChildItem -LiteralPath $Win32Dir -File | Where-Object $P
 if (-not ($Pruned -contains "setuptools" -and $Pruned -contains "pythonwin")) {
   throw "setuptools or pywin32's pythonwin was not found to leave out: check the prune list ($($Pruned -join ', '))"
 }
+# Trim OpenCV's unused 41 MB FFmpeg videoio DLL (Freefall uses cv2 image/contour
+# ops only, never cv2.VideoCapture), numpy's shipped test suites, and .pyi stubs.
+$Cv2Dir = Join-Path $SitePackages "cv2"
+if (Test-Path -LiteralPath $Cv2Dir) {
+  foreach ($FfmpegDll in @(Get-ChildItem -LiteralPath $Cv2Dir -File -Filter "opencv_videoio_ffmpeg*.dll")) {
+    Remove-Item -LiteralPath $FfmpegDll.FullName -Force
+    $Pruned += $FfmpegDll.Name
+  }
+}
+$NumpyDir = Join-Path $SitePackages "numpy"
+if (Test-Path -LiteralPath $NumpyDir) {
+  $NumpyTests = @(Get-ChildItem -LiteralPath $NumpyDir -Recurse -Directory -Filter "tests")
+  foreach ($TestDir in $NumpyTests) {
+    Remove-Item -LiteralPath $TestDir.FullName -Recurse -Force
+  }
+  if ($NumpyTests.Count -gt 0) { $Pruned += "numpy/tests($($NumpyTests.Count))" }
+}
+$StubFiles = @(Get-ChildItem -LiteralPath $SitePackages -Recurse -File -Filter "*.pyi")
+foreach ($Stub in $StubFiles) {
+  Remove-Item -LiteralPath $Stub.FullName -Force
+}
+if ($StubFiles.Count -gt 0) { $Pruned += "*.pyi($($StubFiles.Count))" }
 Write-Host "left out ($($Pruned.Count)): $($Pruned -join ', ')"
 # pip --target puts console-script launchers in site-packages\bin.
 foreach ($Scripts in @((Join-Path $SitePackages "bin"), (Join-Path $PyDir "Scripts"))) {
@@ -239,6 +261,9 @@ if ($LASTEXITCODE -ne 0) { throw "the bundled brain does not import" }
 # What mcp needs of the pruned pywin32 (Job Objects for stdio child processes).
 & $Python -I -B -c "import pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities; print('pywin32 ok')"
 if ($LASTEXITCODE -ne 0) { throw "pywin32 as pruned does not import" }
+# What icon_boxes needs of the pruned OpenCV + NumPy (Canny + findContours).
+& $Python -I -B -c "import cv2, numpy as np; g = np.zeros((32, 32), dtype=np.uint8); cv2.Canny(g, 40, 120); print('cv2 ok')"
+if ($LASTEXITCODE -ne 0) { throw "cv2 as pruned does not import" }
 # The launchers: freefall.cmd (the Start menu entry) starts the brain through
 # freefall-brain.cmd and asks for tasks; bin\freefall-brain.cmd runs that one
 # from PATH, which holds only bin\ (public #1105). bin\freefall.cmd runs the

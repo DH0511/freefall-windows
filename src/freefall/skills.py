@@ -60,7 +60,7 @@ def load(path: str | os.PathLike[str]) -> dict[str, Routine]:
         raise RoutineLibraryError(str(exc)) from exc
 
 
-def listing(path: str | os.PathLike[str]) -> list[dict[str, Any]]:
+def listing(path: str | os.PathLike[str], *, include_meta: bool = False) -> list[dict[str, Any]]:
     """Public names and sizes for a UI. Never expose the stored plan."""
     target = _path(path)
     if not target.exists():
@@ -75,7 +75,11 @@ def listing(path: str | os.PathLike[str]) -> list[dict[str, Any]]:
     out = []
     for key, routine in found.items():
         name = next((row.get("name") for row in rows if _key(row.get("name", "")) == key), key)
-        out.append({"name": name, "steps": len(routine.steps)})
+        item: dict[str, Any] = {"name": name, "steps": len(routine.steps)}
+        if include_meta:
+            item["accepts_input"] = routine.accepts_input
+            item["has_input_slot"] = routine.has_input_slot
+        out.append(item)
     return out
 
 
